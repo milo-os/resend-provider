@@ -20,6 +20,42 @@ type SendEmailInput struct {
 	TextBody       string
 	// Tags are attached to the email and echoed back in webhook events.
 	Tags []rtime.Tag
+	// Template, when set, asks the provider to render a template it hosts.
+	// Subject, HtmlBody and TextBody are then left empty and the provider
+	// uses the hosted template's own.
+	Template *SendEmailTemplate
+}
+
+// SendEmailTemplate names a provider-hosted template and the values for its variables.
+type SendEmailTemplate struct {
+	// ID is the provider's template ID or alias.
+	ID string
+	// Variables maps each variable name to its value.
+	Variables map[string]string
+}
+
+// GetTemplateInput identifies a provider-hosted template.
+type GetTemplateInput struct {
+	// ID is the provider's template ID or alias.
+	ID string
+}
+
+// GetTemplateOutput describes a provider-hosted template.
+type GetTemplateOutput struct {
+	ID        string
+	Alias     string
+	Published bool
+	Variables []TemplateVariable
+}
+
+// TemplateVariable is a variable that a provider-hosted template declares.
+type TemplateVariable struct {
+	Key string
+	// Type is the provider's type for the variable, such as "string" or "number".
+	Type string
+	// HasFallback reports whether the provider renders a fallback value when
+	// the email leaves the variable out.
+	HasFallback bool
 }
 
 // SendEmailOutput contains the output of the email provider
@@ -121,4 +157,7 @@ type EmailProvider interface {
 	DeleteContactGroupMembership(ctx context.Context, input DeleteContactGroupMembershipInput) (DeleteContactGroupMembershipOutput, error)
 	CreateContact(ctx context.Context, input CreateContactInput) (CreateContactOutput, error)
 	DeleteContact(ctx context.Context, input DeleteContactInput) (DeleteContactOutput, error)
+	// GetTemplate returns a provider-hosted template. It returns a NotFound
+	// error when the provider has no template with that ID or alias.
+	GetTemplate(ctx context.Context, input GetTemplateInput) (GetTemplateOutput, error)
 }

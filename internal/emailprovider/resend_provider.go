@@ -63,7 +63,7 @@ func (r *ResendEmailProvider) SendEmail(ctx context.Context, input SendEmailInpu
 	// retry within Resend's 24-hour window returns the original email instead
 	// of sending it again. SendEmailRequest.Headers would add it to the
 	// delivered message instead.
-	resp, err := r.client.Emails.SendWithOptions(ctx, &resend.SendEmailRequest{
+	request := &resend.SendEmailRequest{
 		From:    input.From,
 		ReplyTo: input.ReplyTo,
 		To:      input.To,
@@ -73,7 +73,20 @@ func (r *ResendEmailProvider) SendEmail(ctx context.Context, input SendEmailInpu
 		Html:    input.HtmlBody,
 		Text:    input.TextBody,
 		Tags:    tags,
-	}, &resend.SendEmailOptions{IdempotencyKey: input.IdempotencyKey})
+	}
+	if input.Template != nil {
+		// Resend renders the hosted template's subject and bodies. An empty
+		// subject is treated as unset, so the template's subject applies.
+		variables := make(map[string]interface{}, len(input.Template.Variables))
+		for name, value := range input.Template.Variables {
+			variables[name] = value
+		}
+		request.Subject = ""
+		request.Html = ""
+		request.Text = ""
+		request.Template = &resend.EmailTemplate{Id: input.Template.ID, Variables: variables}
+	}
+	resp, err := r.client.Emails.SendWithOptions(ctx, request, &resend.SendEmailOptions{IdempotencyKey: input.IdempotencyKey})
 	if err != nil {
 		return output, fmt.Errorf("failed to send email using resend: %w", err)
 	}
@@ -286,5 +299,34 @@ func (r *ResendEmailProvider) DeleteContact(ctx context.Context, input DeleteCon
 	}
 
 	output.Deleted = resp.Deleted
+	return output, nil
+}
+
+// GetTemplate satisfies the EmailProvider interface. It looks the template up
+// by ID or alias and returns a NotFound error when Resend has no such template.
+func (r *ResendEmailProvider) GetTemplate(ctx context.Context, input GetTemplateInput) (GetTemplateOutput, error) {
+	output := GetTemplateOutput{}
+
+	// The identifier comes from the EmailTemplate, so escape it: it becomes a
+	// path segment of the request URL.
+	resp, err := r.client.Templates.GetWithContext(ctx, url.PathEscape(input.ID))
+	if err != nil {
+		return output, TranslateResendError(err, schema.GroupResource{Group: "resend", Resource: "templates"}, input.ID)
+	}
+
+	output.ID = resp.Id
+	output.Alias = resp.Alias
+	output.Published = resp.PublishedAt != ""
+	for _, v := range resp.Variables {
+		if v == nil {
+			continue
+		}
+		output.Variables = append(output.Variables, TemplateVariable{
+			Key:         v.Key,
+			Type:        string(v.Type),
+			HasFallback: v.FallbackValue != nil,
+		})
+	}
+
 	return output, nil
 }
