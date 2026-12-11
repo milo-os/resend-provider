@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 
 	iammiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
@@ -129,14 +130,28 @@ func (r *EmailController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 
 	log.Info("Sending email")
 
-	// Send email
-	output, err := r.EmailProvider.Send(ctx, email.DeepCopy(), emailTemplate.DeepCopy(), recipientEmailAddress)
+	// Send email. An EmailTemplate with providerTemplateRef is rendered by
+	// Resend from its hosted template; any other is rendered here from its
+	// inline bodies. A provider template failure never falls back to the
+	// inline bodies: it is recorded on the Email and retried.
+	var output emailprovider.SendEmailRenderedOutput
+	if ref := emailTemplate.Spec.ProviderTemplateRef; ref != nil {
+		log.Info("Sending email with provider template", "provider", ref.Provider, "providerTemplateID", ref.ID)
+		output, err = r.EmailProvider.SendProviderTemplate(ctx, email.DeepCopy(), emailTemplate.DeepCopy(), recipientEmailAddress)
+	} else {
+		output, err = r.EmailProvider.Send(ctx, email.DeepCopy(), emailTemplate.DeepCopy(), recipientEmailAddress)
+	}
 	if err != nil {
 		log.Error(err, "Failed to send email", "email", email.Name)
+		reason := notificationmiloapiscomv1alpha1.EmailDeliveryFailedReason
+		var templateErr *emailprovider.ProviderTemplateError
+		if stderrors.As(err, &templateErr) {
+			reason = templateErr.Reason
+		}
 		if err := r.updateEmailStatus(ctx, base, email, metav1.Condition{
 			Type:               notificationmiloapiscomv1alpha1.EmailDeliveredCondition,
 			Status:             metav1.ConditionFalse,
-			Reason:             notificationmiloapiscomv1alpha1.EmailDeliveryFailedReason,
+			Reason:             reason,
 			Message:            fmt.Sprintf("Email delivery failed: %s", err.Error()),
 			LastTransitionTime: metav1.Now(),
 		}); err != nil {

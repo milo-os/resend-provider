@@ -340,3 +340,134 @@ func TestCreateContactGroupMembership_AddsWhenNotMember(t *testing.T) {
 		t.Errorf("added the contact to the segment %d times, want 1", n)
 	}
 }
+
+func TestSendEmail_TemplateModeSendsTemplateWithoutBodies(t *testing.T) {
+	var body map[string]any
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": "delivery-1"})
+	})
+
+	out, err := p.SendEmail(context.Background(), SendEmailInput{
+		From:     "from@example.com",
+		To:       []string{"to@example.com"},
+		Subject:  "ignored",
+		HtmlBody: "<p>ignored</p>",
+		TextBody: "ignored",
+		Template: &SendEmailTemplate{ID: "user-welcome", Variables: map[string]string{"UserName": "Ada"}},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.DeliveryID != "delivery-1" {
+		t.Errorf("delivery ID %q", out.DeliveryID)
+	}
+	if _, ok := body["html"]; ok {
+		t.Errorf("template mode must not send html: %v", body)
+	}
+	if _, ok := body["text"]; ok {
+		t.Errorf("template mode must not send text: %v", body)
+	}
+	if body["subject"] != "" {
+		t.Errorf("template mode must leave the subject to the template, got %v", body["subject"])
+	}
+	tmpl, _ := body["template"].(map[string]any)
+	vars, _ := tmpl["variables"].(map[string]any)
+	if tmpl["id"] != "user-welcome" || vars["UserName"] != "Ada" {
+		t.Errorf("unexpected template payload %v", body["template"])
+	}
+}
+
+func TestSendEmail_InlineModeSendsNoTemplate(t *testing.T) {
+	var body map[string]any
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		writeJSON(w, http.StatusOK, map[string]any{"id": "delivery-1"})
+	})
+
+	if _, err := p.SendEmail(context.Background(), SendEmailInput{
+		From: "from@example.com", To: []string{"to@example.com"}, Subject: "Hi", HtmlBody: "<p>Hi</p>",
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, ok := body["template"]; ok {
+		t.Errorf("inline mode must not send a template: %v", body)
+	}
+	if body["html"] != "<p>Hi</p>" || body["subject"] != "Hi" {
+		t.Errorf("unexpected inline payload %v", body)
+	}
+}
+
+func TestGetTemplate_ParsesTemplate(t *testing.T) {
+	var path string
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.EscapedPath()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"object": "template", "id": "tmpl-1", "alias": "user-welcome", "status": "published",
+			"published_at": "2026-12-01 10:00:00.000000+00",
+			"variables": []map[string]any{
+				{"id": "v1", "key": "UserName", "type": "string", "fallback_value": nil},
+				{"id": "v2", "key": "Footer", "type": "string", "fallback_value": "Thanks"},
+			},
+		})
+	})
+
+	out, err := p.GetTemplate(context.Background(), GetTemplateInput{ID: "user-welcome"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if path != "/templates/user-welcome" {
+		t.Errorf("requested %q", path)
+	}
+	if out.ID != "tmpl-1" || out.Alias != "user-welcome" || !out.Published {
+		t.Errorf("unexpected template %+v", out)
+	}
+	want := []TemplateVariable{{Key: "UserName", Type: "string"}, {Key: "Footer", Type: "string", HasFallback: true}}
+	if fmt.Sprint(out.Variables) != fmt.Sprint(want) {
+		t.Errorf("variables %+v, want %+v", out.Variables, want)
+	}
+}
+
+func TestGetTemplate_UnpublishedTemplate(t *testing.T) {
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"object": "template", "id": "tmpl-1", "status": "draft", "published_at": nil})
+	})
+
+	out, err := p.GetTemplate(context.Background(), GetTemplateInput{ID: "tmpl-1"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.Published {
+		t.Errorf("a template with no published_at must not be reported as published")
+	}
+}
+
+func TestGetTemplate_NotFoundStatusIsNotFound(t *testing.T) {
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"statusCode": 404, "name": "not_found", "message": "Template not found"})
+	})
+
+	_, err := p.GetTemplate(context.Background(), GetTemplateInput{ID: "user-welcome"})
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("expected a NotFound error for a 404, got %v", err)
+	}
+}
+
+func TestGetTemplate_EscapesIdentifier(t *testing.T) {
+	var path string
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.EscapedPath()
+		writeJSON(w, http.StatusOK, map[string]any{"object": "template", "id": "tmpl-1"})
+	})
+
+	if _, err := p.GetTemplate(context.Background(), GetTemplateInput{ID: "../emails"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if path != "/templates/..%2Femails" {
+		t.Errorf("identifier must stay one path segment, requested %q", path)
+	}
+}

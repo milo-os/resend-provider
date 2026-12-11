@@ -12,6 +12,8 @@
 
 * **Template Rendering**: Dynamic email content using EmailTemplate CRDs with variable substitution
 
+* **Resend Hosted Templates**: An EmailTemplate with `spec.providerTemplateRef` (`provider: Resend`, and `id` set to a template ID or alias) is sent as that Resend template, with the Email's variables, instead of the inline HTML. Before each send, the controller checks that the Resend template exists, is published, and declares the same variables as the EmailTemplate. If a check fails, nothing is sent: the Email's `Delivered` condition goes `False` with reason `ProviderTemplateNotFound`, `ProviderTemplateNotPublished`, `ProviderTemplateVariableDrift`, or `ProviderTemplateUnsupported`, and the Email is retried. The controller never falls back to the inline HTML on its own. To roll back, remove `providerTemplateRef`. In this mode the Email's `status.htmlBody`, `status.textBody`, and `status.subject` stay empty, because Resend renders the email.
+
 * **Idempotency**: Sends the Email UID as Resend's `Idempotency-Key`, so a retry within 24 hours doesn't send the email again. Contacts and segment memberships are looked up before they're created.
 
 * **Status Tracking**: Kubernetes conditions for email delivery states (Pending/Delivered/Failed)
