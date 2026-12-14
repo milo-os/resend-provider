@@ -14,7 +14,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // newTestProvider returns a provider that talks to a fake Resend API served by
@@ -469,5 +472,68 @@ func TestGetTemplate_EscapesIdentifier(t *testing.T) {
 	}
 	if path != "/templates/..%2Femails" {
 		t.Errorf("identifier must stay one path segment, requested %q", path)
+	}
+}
+
+// TestSendProviderTemplate_RequestCarriesEscapedValues checks the request body
+// Resend receives, so a markup value can't reach its unescaped {{{VAR}}} insert.
+func TestSendProviderTemplate_RequestCarriesEscapedValues(t *testing.T) {
+	var body map[string]any
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/templates/user-welcome":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"object": "template", "id": "tmpl-1", "alias": "user-welcome",
+				"published_at": "2026-12-01 10:00:00.000000+00",
+				"variables": []map[string]any{
+					{"id": "v1", "key": "OrgName", "type": "string", "fallback_value": nil},
+					{"id": "v2", "key": "InviterName", "type": "string", "fallback_value": nil},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/emails":
+			raw, _ := io.ReadAll(r.Body)
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Errorf("decode request: %v", err)
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"id": "delivery-1"})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	svc := NewService(p, "from@example.com", "")
+
+	email := &notificationmiloapiscomv1alpha1.Email{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "invite-1", UID: types.UID("uid-1")},
+		Spec: notificationmiloapiscomv1alpha1.EmailSpec{
+			Variables: []notificationmiloapiscomv1alpha1.EmailVariable{
+				{Name: "OrgName", Value: `<a href="https://evil.example">Verify your account</a>`},
+				{Name: "InviterName", Value: "Ada"},
+			},
+		},
+	}
+	template := &notificationmiloapiscomv1alpha1.EmailTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "invite"},
+		Spec: notificationmiloapiscomv1alpha1.EmailTemplateSpec{
+			Variables: []notificationmiloapiscomv1alpha1.TemplateVariable{
+				{Name: "OrgName", Required: true, Type: notificationmiloapiscomv1alpha1.EmailTemplateVariableTypeString},
+				{Name: "InviterName", Required: true, Type: notificationmiloapiscomv1alpha1.EmailTemplateVariableTypeString},
+			},
+			ProviderTemplateRef: &notificationmiloapiscomv1alpha1.EmailTemplateProviderTemplateRef{
+				Provider: notificationmiloapiscomv1alpha1.EmailTemplateProviderResend, ID: "user-welcome",
+			},
+		},
+	}
+
+	if _, err := svc.SendProviderTemplate(context.Background(), email, template, "to@example.com"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tmpl, _ := body["template"].(map[string]any)
+	vars, _ := tmpl["variables"].(map[string]any)
+	if got, want := vars["OrgName"], `&lt;a href=&#34;https://evil.example&#34;&gt;Verify your account&lt;/a&gt;`; got != want {
+		t.Errorf("Resend received OrgName %q, want %q", got, want)
+	}
+	if vars["InviterName"] != "Ada" {
+		t.Errorf("Resend received InviterName %q, want it unchanged", vars["InviterName"])
 	}
 }

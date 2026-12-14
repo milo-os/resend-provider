@@ -144,6 +144,33 @@ var _ = ginko.Describe("EmailController.Reconcile with a provider template", fun
 		gomega.Expect(cond.Reason).To(gomega.Equal(emailprovider.ProviderTemplateNotFoundReason))
 	})
 
+	ginko.It("records a javascript: url variable on the Email and sends nothing", func() {
+		template := &notificationmiloapiscomv1alpha1.EmailTemplate{}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "welcome-template"}, template)).To(gomega.Succeed())
+		template.Spec.Variables = append(template.Spec.Variables, notificationmiloapiscomv1alpha1.TemplateVariable{
+			Name: "Link", Required: true, Type: notificationmiloapiscomv1alpha1.EmailTemplateVariableTypeURL,
+		})
+		gomega.Expect(k8sClient.Update(ctx, template)).To(gomega.Succeed())
+		email := &notificationmiloapiscomv1alpha1.Email{}
+		gomega.Expect(k8sClient.Get(ctx, req.NamespacedName, email)).To(gomega.Succeed())
+		email.Spec.Variables = append(email.Spec.Variables, notificationmiloapiscomv1alpha1.EmailVariable{Name: "Link", Value: "javascript:alert(1)"})
+		gomega.Expect(k8sClient.Update(ctx, email)).To(gomega.Succeed())
+		fakeProv.GetTemplateOutput.Variables = append(fakeProv.GetTemplateOutput.Variables, emailprovider.TemplateVariable{Key: "Link", Type: "string"})
+
+		_, err := controller.Reconcile(ctx, req)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(fakeProv.SendEmailCallCount).To(gomega.Equal(0))
+
+		fetched := &notificationmiloapiscomv1alpha1.Email{}
+		gomega.Expect(k8sClient.Get(ctx, req.NamespacedName, fetched)).To(gomega.Succeed())
+		gomega.Expect(fetched.Status.ProviderID).To(gomega.BeEmpty())
+		cond := meta.FindStatusCondition(fetched.Status.Conditions, notificationmiloapiscomv1alpha1.EmailDeliveredCondition)
+		gomega.Expect(cond).NotTo(gomega.BeNil())
+		gomega.Expect(cond.Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(cond.Reason).To(gomega.Equal(emailprovider.ProviderTemplateInvalidVariableReason))
+		gomega.Expect(cond.Message).To(gomega.ContainSubstring(`"Link"`))
+	})
+
 	ginko.It("uses the inline path once providerTemplateRef is removed", func() {
 		template := &notificationmiloapiscomv1alpha1.EmailTemplate{}
 		gomega.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "welcome-template"}, template)).To(gomega.Succeed())

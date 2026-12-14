@@ -3,6 +3,8 @@ package emailprovider
 import (
 	"context"
 	"fmt"
+	"html"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -31,6 +33,9 @@ const (
 	// ProviderTemplateVariableDriftReason means the EmailTemplate's declared
 	// variables don't match the variables the Resend template declares.
 	ProviderTemplateVariableDriftReason = "ProviderTemplateVariableDrift"
+	// ProviderTemplateInvalidVariableReason means an Email variable of type
+	// url holds something other than an absolute http or https URL.
+	ProviderTemplateInvalidVariableReason = "ProviderTemplateInvalidVariable"
 )
 
 // providerTemplateCacheTTL is how long a Resend template lookup is reused.
@@ -140,9 +145,9 @@ func (s *Service) SendProviderTemplate(ctx context.Context,
 	// Variables are already validated by Milo webhooks to match the
 	// EmailTemplate's declared variables, which the drift check above matched
 	// to the Resend template's.
-	variables := make(map[string]string, len(email.Spec.Variables))
-	for _, v := range email.Spec.Variables {
-		variables[v.Name] = v.Value
+	variables, err := providerTemplateVariables(email, template)
+	if err != nil {
+		return output, err
 	}
 
 	providerOutput, err := s.provider.SendEmail(ctx, SendEmailInput{
@@ -161,6 +166,49 @@ func (s *Service) SendProviderTemplate(ctx context.Context,
 	output.DeliveryID = providerOutput.DeliveryID
 
 	return output, nil
+}
+
+// providerTemplateVariables returns the Email's variables as Resend should
+// receive them. Resend inserts variables with {{{VAR}}}, Mustache's unescaped
+// form, so each value is HTML-escaped here; otherwise a value such as an
+// organization name could add its own markup and links to the email. Escaping
+// happens even for url variables, since an escaped URL is still correct inside
+// an href attribute.
+//
+// A url variable must also be an absolute http or https URL, so a value such
+// as javascript: or data: never reaches an href. Milo's Email webhook already
+// requires https, and this check holds even if that changes.
+func providerTemplateVariables(
+	email *notificationmiloapiscomv1alpha1.Email,
+	template *notificationmiloapiscomv1alpha1.EmailTemplate,
+) (map[string]string, error) {
+	types := make(map[string]notificationmiloapiscomv1alpha1.EmailTemplateVariableType, len(template.Spec.Variables))
+	for _, v := range template.Spec.Variables {
+		types[v.Name] = v.Type
+	}
+
+	variables := make(map[string]string, len(email.Spec.Variables))
+	for _, v := range email.Spec.Variables {
+		if types[v.Name] == notificationmiloapiscomv1alpha1.EmailTemplateVariableTypeURL && !isHTTPURL(v.Value) {
+			return nil, &ProviderTemplateError{
+				Reason: ProviderTemplateInvalidVariableReason,
+				Message: fmt.Sprintf("Email variable %q has type url in EmailTemplate %q, but its value is not an absolute http or https URL",
+					v.Name, template.Name),
+			}
+		}
+		variables[v.Name] = html.EscapeString(v.Value)
+	}
+	return variables, nil
+}
+
+// isHTTPURL reports whether value is an absolute http or https URL with a host.
+func isHTTPURL(value string) bool {
+	parsed, err := url.Parse(value)
+	if err != nil {
+		return false
+	}
+	// url.Parse lowercases the scheme, so HTTPS: and JavaScript: are caught too.
+	return (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
 }
 
 // getProviderTemplate returns the hosted template, from the cache when a

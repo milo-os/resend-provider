@@ -290,3 +290,114 @@ func TestSend_InlineModeUnchanged(t *testing.T) {
 		t.Errorf("inline mode must not use a provider template")
 	}
 }
+
+// urlTemplateFixtures returns the welcome fixtures with an extra url variable,
+// Link, declared on the EmailTemplate and the Resend template.
+func urlTemplateFixtures(link string) (*notificationmiloapiscomv1alpha1.Email, *notificationmiloapiscomv1alpha1.EmailTemplate, emailprovider.GetTemplateOutput) {
+	email, template := templateModeFixtures()
+	email.Spec.Variables = append(email.Spec.Variables, notificationmiloapiscomv1alpha1.EmailVariable{Name: "Link", Value: link})
+	template.Spec.Variables = append(template.Spec.Variables, notificationmiloapiscomv1alpha1.TemplateVariable{
+		Name: "Link", Required: true, Type: notificationmiloapiscomv1alpha1.EmailTemplateVariableTypeURL,
+	})
+	hosted := publishedHosted()
+	hosted.Variables = append(hosted.Variables, emailprovider.TemplateVariable{Key: "Link", Type: "string"})
+	return email, withRef(template, resendRef), hosted
+}
+
+func TestSendProviderTemplate_EscapesVariableValues(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{name: "plain value is unchanged", value: "Ada Lovelace", want: "Ada Lovelace"},
+		{name: "unicode value is unchanged", value: "Zoë Ünal", want: "Zoë Ünal"},
+		{
+			name:  "markup is escaped",
+			value: `<a href="https://evil.example">Verify your account</a>`,
+			want:  `&lt;a href=&#34;https://evil.example&#34;&gt;Verify your account&lt;/a&gt;`,
+		},
+		{name: "ampersand and apostrophe are escaped", value: "Tom & Jerry's", want: "Tom &amp; Jerry&#39;s"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prov := &mockprovider.MockEmailProvider{GetTemplateOutput: publishedHosted()}
+			svc := emailprovider.NewService(prov, "from@example.com", "")
+			email, template := templateModeFixtures()
+			email.Spec.Variables[0].Value = tt.value
+
+			if _, err := svc.SendProviderTemplate(context.Background(), email, withRef(template, resendRef), "to@example.com"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := prov.LastSendEmailInput.Template.Variables["UserName"]; got != tt.want {
+				t.Errorf("sent %q, want %q", got, tt.want)
+			}
+			if email.Spec.Variables[0].Value != tt.value {
+				t.Errorf("the Email's own variable was changed to %q", email.Spec.Variables[0].Value)
+			}
+		})
+	}
+}
+
+func TestSendProviderTemplate_AcceptsHTTPURLs(t *testing.T) {
+	tests := []struct {
+		link string
+		want string
+	}{
+		{link: "https://cloud.datum.net/invitations/abc", want: "https://cloud.datum.net/invitations/abc"},
+		{link: "http://localhost:8080/verify", want: "http://localhost:8080/verify"},
+		{link: "HTTPS://cloud.datum.net/x", want: "HTTPS://cloud.datum.net/x"},
+		// An escaped & is still the same URL inside an href attribute.
+		{link: "https://cloud.datum.net/verify?a=1&b=2", want: "https://cloud.datum.net/verify?a=1&amp;b=2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.link, func(t *testing.T) {
+			email, template, hosted := urlTemplateFixtures(tt.link)
+			prov := &mockprovider.MockEmailProvider{GetTemplateOutput: hosted}
+			svc := emailprovider.NewService(prov, "from@example.com", "")
+
+			if _, err := svc.SendProviderTemplate(context.Background(), email, template, "to@example.com"); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := prov.LastSendEmailInput.Template.Variables["Link"]; got != tt.want {
+				t.Errorf("sent %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSendProviderTemplate_RefusesNonHTTPURLs(t *testing.T) {
+	for _, link := range []string{
+		"javascript:alert(document.cookie)",
+		"JavaScript:alert(1)",
+		" javascript:alert(1)",
+		"data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+		"vbscript:msgbox(1)",
+		"mailto:someone@example.com",
+		"//evil.example/path",
+		"/relative/path",
+		"https:no-host",
+		"not a url",
+	} {
+		t.Run(link, func(t *testing.T) {
+			email, template, hosted := urlTemplateFixtures(link)
+			prov := &mockprovider.MockEmailProvider{GetTemplateOutput: hosted}
+			svc := emailprovider.NewService(prov, "from@example.com", "")
+
+			_, err := svc.SendProviderTemplate(context.Background(), email, template, "to@example.com")
+			var templateErr *emailprovider.ProviderTemplateError
+			if !errors.As(err, &templateErr) {
+				t.Fatalf("expected a ProviderTemplateError, got %v", err)
+			}
+			if templateErr.Reason != emailprovider.ProviderTemplateInvalidVariableReason {
+				t.Errorf("reason %q, want %q", templateErr.Reason, emailprovider.ProviderTemplateInvalidVariableReason)
+			}
+			if !strings.Contains(err.Error(), `"Link"`) || !strings.Contains(err.Error(), "http or https") {
+				t.Errorf("message %q should name the variable and the allowed schemes", err.Error())
+			}
+			if prov.SendEmailCallCount != 0 {
+				t.Errorf("SendEmail called %d times; an invalid url variable must not send", prov.SendEmailCallCount)
+			}
+		})
+	}
+}
