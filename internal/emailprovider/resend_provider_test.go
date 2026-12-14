@@ -14,7 +14,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // newTestProvider returns a provider that talks to a fake Resend API served by
@@ -338,5 +341,199 @@ func TestCreateContactGroupMembership_AddsWhenNotMember(t *testing.T) {
 	}
 	if n := log.posts("/contacts/contact-1/segments/seg-target"); n != 1 {
 		t.Errorf("added the contact to the segment %d times, want 1", n)
+	}
+}
+
+func TestSendEmail_TemplateModeSendsTemplateWithoutBodies(t *testing.T) {
+	var body map[string]any
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": "delivery-1"})
+	})
+
+	out, err := p.SendEmail(context.Background(), SendEmailInput{
+		From:     "from@example.com",
+		To:       []string{"to@example.com"},
+		Subject:  "ignored",
+		HtmlBody: "<p>ignored</p>",
+		TextBody: "ignored",
+		Template: &SendEmailTemplate{ID: "user-welcome", Variables: map[string]string{"UserName": "Ada"}},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.DeliveryID != "delivery-1" {
+		t.Errorf("delivery ID %q", out.DeliveryID)
+	}
+	if _, ok := body["html"]; ok {
+		t.Errorf("template mode must not send html: %v", body)
+	}
+	if _, ok := body["text"]; ok {
+		t.Errorf("template mode must not send text: %v", body)
+	}
+	if body["subject"] != "" {
+		t.Errorf("template mode must leave the subject to the template, got %v", body["subject"])
+	}
+	tmpl, _ := body["template"].(map[string]any)
+	vars, _ := tmpl["variables"].(map[string]any)
+	if tmpl["id"] != "user-welcome" || vars["UserName"] != "Ada" {
+		t.Errorf("unexpected template payload %v", body["template"])
+	}
+}
+
+func TestSendEmail_InlineModeSendsNoTemplate(t *testing.T) {
+	var body map[string]any
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		writeJSON(w, http.StatusOK, map[string]any{"id": "delivery-1"})
+	})
+
+	if _, err := p.SendEmail(context.Background(), SendEmailInput{
+		From: "from@example.com", To: []string{"to@example.com"}, Subject: "Hi", HtmlBody: "<p>Hi</p>",
+	}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, ok := body["template"]; ok {
+		t.Errorf("inline mode must not send a template: %v", body)
+	}
+	if body["html"] != "<p>Hi</p>" || body["subject"] != "Hi" {
+		t.Errorf("unexpected inline payload %v", body)
+	}
+}
+
+func TestGetTemplate_ParsesTemplate(t *testing.T) {
+	var path string
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.EscapedPath()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"object": "template", "id": "tmpl-1", "alias": "user-welcome", "status": "published",
+			"published_at": "2026-12-01 10:00:00.000000+00",
+			"variables": []map[string]any{
+				{"id": "v1", "key": "UserName", "type": "string", "fallback_value": nil},
+				{"id": "v2", "key": "Footer", "type": "string", "fallback_value": "Thanks"},
+			},
+		})
+	})
+
+	out, err := p.GetTemplate(context.Background(), GetTemplateInput{ID: "user-welcome"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if path != "/templates/user-welcome" {
+		t.Errorf("requested %q", path)
+	}
+	if out.ID != "tmpl-1" || out.Alias != "user-welcome" || !out.Published {
+		t.Errorf("unexpected template %+v", out)
+	}
+	want := []TemplateVariable{{Key: "UserName", Type: "string"}, {Key: "Footer", Type: "string", HasFallback: true}}
+	if fmt.Sprint(out.Variables) != fmt.Sprint(want) {
+		t.Errorf("variables %+v, want %+v", out.Variables, want)
+	}
+}
+
+func TestGetTemplate_UnpublishedTemplate(t *testing.T) {
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"object": "template", "id": "tmpl-1", "status": "draft", "published_at": nil})
+	})
+
+	out, err := p.GetTemplate(context.Background(), GetTemplateInput{ID: "tmpl-1"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.Published {
+		t.Errorf("a template with no published_at must not be reported as published")
+	}
+}
+
+func TestGetTemplate_NotFoundStatusIsNotFound(t *testing.T) {
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"statusCode": 404, "name": "not_found", "message": "Template not found"})
+	})
+
+	_, err := p.GetTemplate(context.Background(), GetTemplateInput{ID: "user-welcome"})
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("expected a NotFound error for a 404, got %v", err)
+	}
+}
+
+func TestGetTemplate_EscapesIdentifier(t *testing.T) {
+	var path string
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.EscapedPath()
+		writeJSON(w, http.StatusOK, map[string]any{"object": "template", "id": "tmpl-1"})
+	})
+
+	if _, err := p.GetTemplate(context.Background(), GetTemplateInput{ID: "../emails"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if path != "/templates/..%2Femails" {
+		t.Errorf("identifier must stay one path segment, requested %q", path)
+	}
+}
+
+// TestSendProviderTemplate_RequestCarriesEscapedValues checks the request body
+// Resend receives, so a markup value can't reach its unescaped {{{VAR}}} insert.
+func TestSendProviderTemplate_RequestCarriesEscapedValues(t *testing.T) {
+	var body map[string]any
+	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/templates/user-welcome":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"object": "template", "id": "tmpl-1", "alias": "user-welcome",
+				"published_at": "2026-12-01 10:00:00.000000+00",
+				"variables": []map[string]any{
+					{"id": "v1", "key": "OrgName", "type": "string", "fallback_value": nil},
+					{"id": "v2", "key": "InviterName", "type": "string", "fallback_value": nil},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/emails":
+			raw, _ := io.ReadAll(r.Body)
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Errorf("decode request: %v", err)
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"id": "delivery-1"})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	svc := NewService(p, "from@example.com", "")
+
+	email := &notificationmiloapiscomv1alpha1.Email{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "invite-1", UID: types.UID("uid-1")},
+		Spec: notificationmiloapiscomv1alpha1.EmailSpec{
+			Variables: []notificationmiloapiscomv1alpha1.EmailVariable{
+				{Name: "OrgName", Value: `<a href="https://evil.example">Verify your account</a>`},
+				{Name: "InviterName", Value: "Ada"},
+			},
+		},
+	}
+	template := &notificationmiloapiscomv1alpha1.EmailTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "invite"},
+		Spec: notificationmiloapiscomv1alpha1.EmailTemplateSpec{
+			Variables: []notificationmiloapiscomv1alpha1.TemplateVariable{
+				{Name: "OrgName", Required: true, Type: notificationmiloapiscomv1alpha1.EmailTemplateVariableTypeString},
+				{Name: "InviterName", Required: true, Type: notificationmiloapiscomv1alpha1.EmailTemplateVariableTypeString},
+			},
+			ProviderTemplateRef: &notificationmiloapiscomv1alpha1.EmailTemplateProviderTemplateRef{
+				Provider: notificationmiloapiscomv1alpha1.EmailTemplateProviderResend, ID: "user-welcome",
+			},
+		},
+	}
+
+	if _, err := svc.SendProviderTemplate(context.Background(), email, template, "to@example.com"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tmpl, _ := body["template"].(map[string]any)
+	vars, _ := tmpl["variables"].(map[string]any)
+	if got, want := vars["OrgName"], `&lt;a href=&#34;https://evil.example&#34;&gt;Verify your account&lt;/a&gt;`; got != want {
+		t.Errorf("Resend received OrgName %q, want %q", got, want)
+	}
+	if vars["InviterName"] != "Ada" {
+		t.Errorf("Resend received InviterName %q, want it unchanged", vars["InviterName"])
 	}
 }

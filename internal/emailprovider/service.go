@@ -16,14 +16,18 @@ type Service struct {
 	provider EmailProvider // Actual email provider
 	from     string        // Default From address
 	replyTo  string        // Default Reply-To address
+	// templates caches provider-hosted template lookups. It is a pointer so
+	// copies of the Service share it.
+	templates *providerTemplateCache
 }
 
 // NewService creates a new Service.
 func NewService(provider EmailProvider, from, replyTo string) *Service {
 	return &Service{
-		provider: provider,
-		from:     from,
-		replyTo:  replyTo,
+		provider:  provider,
+		from:      from,
+		replyTo:   replyTo,
+		templates: newProviderTemplateCache(),
 	}
 }
 
@@ -38,7 +42,8 @@ type SendEmailRenderedOutput struct {
 }
 
 // Send takes the CRD objects coming from Milo, renders the templates and finally
-// hands the result to the configured Provider.
+// hands the result to the configured Provider. It is the inline mode path; an
+// EmailTemplate with providerTemplateRef goes through SendProviderTemplate.
 func (s *Service) Send(ctx context.Context,
 	email *notificationmiloapiscomv1alpha1.Email,
 	template *notificationmiloapiscomv1alpha1.EmailTemplate,
