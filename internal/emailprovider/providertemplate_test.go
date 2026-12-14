@@ -377,6 +377,7 @@ func TestSendProviderTemplate_RefusesNonHTTPURLs(t *testing.T) {
 		"//evil.example/path",
 		"/relative/path",
 		"https:no-host",
+		"https://:80/port-without-host",
 		"not a url",
 	} {
 		t.Run(link, func(t *testing.T) {

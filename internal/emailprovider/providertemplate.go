@@ -208,7 +208,7 @@ func isHTTPURL(value string) bool {
 		return false
 	}
 	// url.Parse lowercases the scheme, so HTTPS: and JavaScript: are caught too.
-	return (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
+	return (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Hostname() != ""
 }
 
 // getProviderTemplate returns the hosted template, from the cache when a
