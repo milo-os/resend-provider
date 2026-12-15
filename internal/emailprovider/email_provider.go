@@ -63,6 +63,19 @@ type SendEmailOutput struct {
 	DeliveryID string
 }
 
+// GetEmailInput identifies an email the provider has accepted.
+type GetEmailInput struct {
+	// ID is the delivery ID that SendEmail returned.
+	ID string
+}
+
+// GetEmailOutput is an accepted email as the provider rendered it.
+type GetEmailOutput struct {
+	Subject  string
+	HtmlBody string
+	TextBody string
+}
+
 // CreateContactGroupInput contains the input of the email provider
 type CreateContactGroupInput struct {
 	DisplayName string
@@ -160,4 +173,7 @@ type EmailProvider interface {
 	// GetTemplate returns a provider-hosted template. It returns a NotFound
 	// error when the provider has no template with that ID or alias.
 	GetTemplate(ctx context.Context, input GetTemplateInput) (GetTemplateOutput, error)
+	// GetEmail returns an email the provider accepted, with the subject and
+	// bodies it rendered.
+	GetEmail(ctx context.Context, input GetEmailInput) (GetEmailOutput, error)
 }

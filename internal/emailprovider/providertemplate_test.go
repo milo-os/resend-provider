@@ -131,6 +131,9 @@ func TestSendProviderTemplate_SendsTemplateAndVariables(t *testing.T) {
 	prov := &mockprovider.MockEmailProvider{
 		GetTemplateOutput: publishedHosted(),
 		SendEmailOutput:   emailprovider.SendEmailOutput{DeliveryID: "delivery-1"},
+		GetEmailOutput: emailprovider.GetEmailOutput{
+			Subject: "Welcome, Ada", HtmlBody: "<p>Hosted Ada</p>", TextBody: "Hosted Ada",
+		},
 	}
 	svc := emailprovider.NewService(prov, "from@example.com", "reply@example.com")
 	email, template := templateModeFixtures()
@@ -139,11 +142,17 @@ func TestSendProviderTemplate_SendsTemplateAndVariables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if out.DeliveryID != "delivery-1" || out.RecipientEmailAddress != "to@example.com" {
-		t.Errorf("unexpected output %+v", out)
+	// The status records what Resend rendered, read back by delivery ID, never
+	// the EmailTemplate's inline bodies.
+	want := emailprovider.SendEmailRenderedOutput{
+		DeliveryID: "delivery-1", RecipientEmailAddress: "to@example.com",
+		Subject: "Welcome, Ada", HTMLBody: "<p>Hosted Ada</p>", TextBody: "Hosted Ada",
 	}
-	if out.HTMLBody != "" || out.TextBody != "" || out.Subject != "" {
-		t.Errorf("template mode must not report inline renders, got %+v", out)
+	if out != want {
+		t.Errorf("output %+v, want %+v", out, want)
+	}
+	if prov.GetEmailCallCount != 1 || prov.LastGetEmailInput.ID != "delivery-1" {
+		t.Errorf("read back %d times, last ID %q; want once, delivery-1", prov.GetEmailCallCount, prov.LastGetEmailInput.ID)
 	}
 
 	in := prov.LastSendEmailInput
@@ -164,6 +173,28 @@ func TestSendProviderTemplate_SendsTemplateAndVariables(t *testing.T) {
 	}
 	if prov.LastGetTemplateInput.ID != "user-welcome" {
 		t.Errorf("looked up %q, want user-welcome", prov.LastGetTemplateInput.ID)
+	}
+}
+
+func TestSendProviderTemplate_ReadBackFailureStillDelivers(t *testing.T) {
+	prov := &mockprovider.MockEmailProvider{
+		GetTemplateOutput: publishedHosted(),
+		SendEmailOutput:   emailprovider.SendEmailOutput{DeliveryID: "delivery-1"},
+		GetEmailErr:       errors.New("rate limit exceeded"),
+	}
+	svc := emailprovider.NewService(prov, "from@example.com", "")
+	email, template := templateModeFixtures()
+
+	out, err := svc.SendProviderTemplate(context.Background(), email, withRef(template, resendRef), "to@example.com")
+	if err != nil {
+		t.Fatalf("a failed read-back must not fail the send: %v", err)
+	}
+	want := emailprovider.SendEmailRenderedOutput{DeliveryID: "delivery-1", RecipientEmailAddress: "to@example.com"}
+	if out != want {
+		t.Errorf("output %+v, want %+v", out, want)
+	}
+	if prov.SendEmailCallCount != 1 || prov.GetEmailCallCount != 1 {
+		t.Errorf("SendEmail called %d times and GetEmail %d times, want 1 each", prov.SendEmailCallCount, prov.GetEmailCallCount)
 	}
 }
 

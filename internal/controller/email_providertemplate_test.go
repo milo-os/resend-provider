@@ -101,12 +101,53 @@ var _ = ginko.Describe("EmailController.Reconcile with a provider template", fun
 		fetched := &notificationmiloapiscomv1alpha1.Email{}
 		gomega.Expect(k8sClient.Get(ctx, req.NamespacedName, fetched)).To(gomega.Succeed())
 		gomega.Expect(fetched.Status.ProviderID).To(gomega.Equal("delivery-123"))
-		gomega.Expect(fetched.Status.HTMLBody).To(gomega.BeEmpty())
-		gomega.Expect(fetched.Status.TextBody).To(gomega.BeEmpty())
-		gomega.Expect(fetched.Status.Subject).To(gomega.BeEmpty())
 		cond := meta.FindStatusCondition(fetched.Status.Conditions, notificationmiloapiscomv1alpha1.EmailDeliveredCondition)
 		gomega.Expect(cond).NotTo(gomega.BeNil())
 		gomega.Expect(cond.Reason).To(gomega.Equal(notificationmiloapiscomv1alpha1.EmailDeliveryPendingReason))
+	})
+
+	ginko.It("records the recipient and what Resend rendered on the Email status", func() {
+		fakeProv.GetEmailOutput = emailprovider.GetEmailOutput{
+			Subject: "Welcome, Ada", HtmlBody: "<p>Hosted Ada</p>", TextBody: "Hosted Ada",
+		}
+
+		_, err := controller.Reconcile(ctx, req)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(fakeProv.LastGetEmailInput.ID).To(gomega.Equal("delivery-123"))
+
+		fetched := &notificationmiloapiscomv1alpha1.Email{}
+		gomega.Expect(k8sClient.Get(ctx, req.NamespacedName, fetched)).To(gomega.Succeed())
+		gomega.Expect(fetched.Status.EmailAddress).To(gomega.Equal("recipient@example.com"))
+		gomega.Expect(fetched.Status.Subject).To(gomega.Equal("Welcome, Ada"))
+		gomega.Expect(fetched.Status.HTMLBody).To(gomega.Equal("<p>Hosted Ada</p>"))
+		gomega.Expect(fetched.Status.TextBody).To(gomega.Equal("Hosted Ada"))
+	})
+
+	ginko.It("counts the send as accepted when reading the email back fails", func() {
+		fakeProv.GetEmailErr = apierrors.NewTooManyRequests("rate limited", 1)
+
+		res, err := controller.Reconcile(ctx, req)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(res).To(gomega.Equal(ctrl.Result{}))
+		gomega.Expect(fakeProv.SendEmailCallCount).To(gomega.Equal(1))
+
+		fetched := &notificationmiloapiscomv1alpha1.Email{}
+		gomega.Expect(k8sClient.Get(ctx, req.NamespacedName, fetched)).To(gomega.Succeed())
+		gomega.Expect(fetched.Status.ProviderID).To(gomega.Equal("delivery-123"))
+		gomega.Expect(fetched.Status.EmailAddress).To(gomega.Equal("recipient@example.com"))
+		gomega.Expect(fetched.Status.Subject).To(gomega.BeEmpty())
+		gomega.Expect(fetched.Status.HTMLBody).To(gomega.BeEmpty())
+		gomega.Expect(fetched.Status.TextBody).To(gomega.BeEmpty())
+		cond := meta.FindStatusCondition(fetched.Status.Conditions, notificationmiloapiscomv1alpha1.EmailDeliveredCondition)
+		gomega.Expect(cond).NotTo(gomega.BeNil())
+		gomega.Expect(cond.Reason).To(gomega.Equal(notificationmiloapiscomv1alpha1.EmailDeliveryPendingReason))
+
+		// A second reconcile sees the provider ID and neither re-sends nor
+		// reads back again.
+		_, err = controller.Reconcile(ctx, req)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(fakeProv.SendEmailCallCount).To(gomega.Equal(1))
+		gomega.Expect(fakeProv.GetEmailCallCount).To(gomega.Equal(1))
 	})
 
 	ginko.It("records variable drift on the Email, sends nothing and retries", func() {
