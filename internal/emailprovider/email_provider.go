@@ -45,6 +45,11 @@ type GetTemplateOutput struct {
 	ID        string
 	Alias     string
 	Published bool
+	// Subject, HtmlBody and TextBody are the template's content, with its
+	// variable placeholders still in them.
+	Subject   string
+	HtmlBody  string
+	TextBody  string
 	Variables []TemplateVariable
 }
 
@@ -56,24 +61,14 @@ type TemplateVariable struct {
 	// HasFallback reports whether the provider renders a fallback value when
 	// the email leaves the variable out.
 	HasFallback bool
+	// Fallback is the value the provider renders when the email leaves the
+	// variable out. It is set only when HasFallback is.
+	Fallback string
 }
 
 // SendEmailOutput contains the output of the email provider
 type SendEmailOutput struct {
 	DeliveryID string
-}
-
-// GetEmailInput identifies an email the provider has accepted.
-type GetEmailInput struct {
-	// ID is the delivery ID that SendEmail returned.
-	ID string
-}
-
-// GetEmailOutput is an accepted email as the provider rendered it.
-type GetEmailOutput struct {
-	Subject  string
-	HtmlBody string
-	TextBody string
 }
 
 // CreateContactGroupInput contains the input of the email provider
@@ -173,7 +168,4 @@ type EmailProvider interface {
 	// GetTemplate returns a provider-hosted template. It returns a NotFound
 	// error when the provider has no template with that ID or alias.
 	GetTemplate(ctx context.Context, input GetTemplateInput) (GetTemplateOutput, error)
-	// GetEmail returns an email the provider accepted, with the subject and
-	// bodies it rendered.
-	GetEmail(ctx context.Context, input GetEmailInput) (GetEmailOutput, error)
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/resend/resend-go/v3"
@@ -317,33 +318,37 @@ func (r *ResendEmailProvider) GetTemplate(ctx context.Context, input GetTemplate
 	output.ID = resp.Id
 	output.Alias = resp.Alias
 	output.Published = resp.PublishedAt != ""
+	output.Subject = resp.Subject
+	output.HtmlBody = resp.Html
+	output.TextBody = resp.Text
 	for _, v := range resp.Variables {
 		if v == nil {
 			continue
 		}
-		output.Variables = append(output.Variables, TemplateVariable{
+		variable := TemplateVariable{
 			Key:         v.Key,
 			Type:        string(v.Type),
 			HasFallback: v.FallbackValue != nil,
-		})
+		}
+		if variable.HasFallback {
+			variable.Fallback = fallbackString(v.FallbackValue)
+		}
+		output.Variables = append(output.Variables, variable)
 	}
 
 	return output, nil
 }
 
-// GetEmail satisfies the EmailProvider interface. It reads a sent email back
-// from Resend, which returns the subject and bodies it rendered.
-func (r *ResendEmailProvider) GetEmail(ctx context.Context, input GetEmailInput) (GetEmailOutput, error) {
-	output := GetEmailOutput{}
-
-	resp, err := r.client.Emails.GetWithContext(ctx, url.PathEscape(input.ID))
-	if err != nil {
-		return output, TranslateResendError(err, schema.GroupResource{Group: "resend", Resource: "emails"}, input.ID)
+// fallbackString writes a template variable's fallback value as Resend renders
+// it. Resend returns a string or a JSON number; a number is written in plain
+// decimal, such as 25 or 1000000000000000000000, never in exponent form.
+func fallbackString(value interface{}) string {
+	switch v := value.(type) {
+	case string:
+		return v
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	default:
+		return fmt.Sprint(v)
 	}
-
-	output.Subject = resp.Subject
-	output.HtmlBody = resp.Html
-	output.TextBody = resp.Text
-
-	return output, nil
 }

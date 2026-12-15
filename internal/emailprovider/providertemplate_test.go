@@ -115,6 +115,9 @@ func templateModeFixtures() (*notificationmiloapiscomv1alpha1.Email, *notificati
 func publishedHosted() emailprovider.GetTemplateOutput {
 	return emailprovider.GetTemplateOutput{
 		ID: "tmpl-1", Alias: "user-welcome", Published: true,
+		Subject:   "Welcome, {{{UserName}}}",
+		HtmlBody:  "<p>Hosted {{{UserName}}}</p>",
+		TextBody:  "Hosted {{{UserName}}}",
 		Variables: []emailprovider.TemplateVariable{{Key: "UserName", Type: "string"}},
 	}
 }
@@ -131,9 +134,6 @@ func TestSendProviderTemplate_SendsTemplateAndVariables(t *testing.T) {
 	prov := &mockprovider.MockEmailProvider{
 		GetTemplateOutput: publishedHosted(),
 		SendEmailOutput:   emailprovider.SendEmailOutput{DeliveryID: "delivery-1"},
-		GetEmailOutput: emailprovider.GetEmailOutput{
-			Subject: "Welcome, Ada", HtmlBody: "<p>Hosted Ada</p>", TextBody: "Hosted Ada",
-		},
 	}
 	svc := emailprovider.NewService(prov, "from@example.com", "reply@example.com")
 	email, template := templateModeFixtures()
@@ -142,17 +142,14 @@ func TestSendProviderTemplate_SendsTemplateAndVariables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	// The status records what Resend rendered, read back by delivery ID, never
-	// the EmailTemplate's inline bodies.
+	// The status records the hosted template rendered with the Email's
+	// variables, never the EmailTemplate's inline bodies.
 	want := emailprovider.SendEmailRenderedOutput{
 		DeliveryID: "delivery-1", RecipientEmailAddress: "to@example.com",
 		Subject: "Welcome, Ada", HTMLBody: "<p>Hosted Ada</p>", TextBody: "Hosted Ada",
 	}
 	if out != want {
 		t.Errorf("output %+v, want %+v", out, want)
-	}
-	if prov.GetEmailCallCount != 1 || prov.LastGetEmailInput.ID != "delivery-1" {
-		t.Errorf("read back %d times, last ID %q; want once, delivery-1", prov.GetEmailCallCount, prov.LastGetEmailInput.ID)
 	}
 
 	in := prov.LastSendEmailInput
@@ -176,25 +173,110 @@ func TestSendProviderTemplate_SendsTemplateAndVariables(t *testing.T) {
 	}
 }
 
-func TestSendProviderTemplate_ReadBackFailureStillDelivers(t *testing.T) {
-	prov := &mockprovider.MockEmailProvider{
-		GetTemplateOutput: publishedHosted(),
-		SendEmailOutput:   emailprovider.SendEmailOutput{DeliveryID: "delivery-1"},
-		GetEmailErr:       errors.New("rate limit exceeded"),
+func TestSendProviderTemplate_RendersHostedTemplate(t *testing.T) {
+	tests := []struct {
+		name      string
+		hosted    emailprovider.GetTemplateOutput
+		variables []notificationmiloapiscomv1alpha1.EmailVariable
+		want      emailprovider.SendEmailRenderedOutput
+	}{
+		{
+			// Resend receives the escaped value and inserts it as is, so the
+			// subject and text carry it escaped too, as in the email sent.
+			name: "values are rendered as sent, HTML-escaped in every part",
+			hosted: emailprovider.GetTemplateOutput{
+				Subject:   "Welcome to {{{OrgName}}}",
+				HtmlBody:  "<p>{{{OrgName}}}</p>",
+				TextBody:  "Join {{{ OrgName }}}",
+				Variables: []emailprovider.TemplateVariable{{Key: "OrgName", Type: "string"}},
+			},
+			variables: []notificationmiloapiscomv1alpha1.EmailVariable{{Name: "OrgName", Value: `Tom & <b>Jerry</b>`}},
+			want: emailprovider.SendEmailRenderedOutput{
+				Subject:  "Welcome to Tom &amp; &lt;b&gt;Jerry&lt;/b&gt;",
+				HTMLBody: "<p>Tom &amp; &lt;b&gt;Jerry&lt;/b&gt;</p>",
+				TextBody: "Join Tom &amp; &lt;b&gt;Jerry&lt;/b&gt;",
+			},
+		},
+		{
+			name: "double-brace placeholders are rendered too",
+			hosted: emailprovider.GetTemplateOutput{
+				Subject: "Hi {{OrgName}}", HtmlBody: "<p>{{ OrgName }}</p>",
+				Variables: []emailprovider.TemplateVariable{{Key: "OrgName", Type: "string"}},
+			},
+			variables: []notificationmiloapiscomv1alpha1.EmailVariable{{Name: "OrgName", Value: "Acme"}},
+			want:      emailprovider.SendEmailRenderedOutput{Subject: "Hi Acme", HTMLBody: "<p>Acme</p>"},
+		},
+		{
+			name: "a variable the Email leaves out renders its fallback",
+			hosted: emailprovider.GetTemplateOutput{
+				Subject: "{{{OrgName}}}", HtmlBody: "<p>{{{OrgName}}}, {{{Footer}}}</p>",
+				Variables: []emailprovider.TemplateVariable{
+					{Key: "OrgName", Type: "string"},
+					{Key: "Footer", Type: "string", HasFallback: true, Fallback: "Thanks"},
+				},
+			},
+			variables: []notificationmiloapiscomv1alpha1.EmailVariable{{Name: "OrgName", Value: "Acme"}},
+			want:      emailprovider.SendEmailRenderedOutput{Subject: "Acme", HTMLBody: "<p>Acme, Thanks</p>"},
+		},
+		{
+			name: "a value the Email sets wins over the fallback",
+			hosted: emailprovider.GetTemplateOutput{
+				HtmlBody:  "<p>{{{Footer}}}</p>",
+				Variables: []emailprovider.TemplateVariable{{Key: "Footer", Type: "string", HasFallback: true, Fallback: "Thanks"}},
+			},
+			variables: []notificationmiloapiscomv1alpha1.EmailVariable{{Name: "Footer", Value: "Cheers"}},
+			want:      emailprovider.SendEmailRenderedOutput{HTMLBody: "<p>Cheers</p>"},
+		},
+		{
+			name: "a placeholder with no value or fallback is left as is",
+			hosted: emailprovider.GetTemplateOutput{
+				Subject: "Hi {{{FIRST_NAME}}}", HtmlBody: "<p>{{{UNSUBSCRIBE_URL}}}</p>",
+			},
+			want: emailprovider.SendEmailRenderedOutput{Subject: "Hi {{{FIRST_NAME}}}", HTMLBody: "<p>{{{UNSUBSCRIBE_URL}}}</p>"},
+		},
+		{
+			name:   "a template with no content leaves the fields empty",
+			hosted: emailprovider.GetTemplateOutput{},
+		},
 	}
-	svc := emailprovider.NewService(prov, "from@example.com", "")
-	email, template := templateModeFixtures()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hosted := tt.hosted
+			hosted.ID, hosted.Alias, hosted.Published = "tmpl-1", "user-welcome", true
+			prov := &mockprovider.MockEmailProvider{
+				GetTemplateOutput: hosted,
+				SendEmailOutput:   emailprovider.SendEmailOutput{DeliveryID: "delivery-1"},
+			}
+			svc := emailprovider.NewService(prov, "from@example.com", "")
+			email, template := templateModeFixtures()
+			email.Spec.Variables = tt.variables
+			// Declare what the drift check expects: each variable the Email
+			// sets as required, and each fallback it leaves out as optional.
+			template.Spec.Variables = nil
+			set := map[string]bool{}
+			for _, v := range tt.variables {
+				set[v.Name] = true
+				template.Spec.Variables = append(template.Spec.Variables, declared(v.Name, true))
+			}
+			for _, v := range hosted.Variables {
+				if v.HasFallback && !set[v.Key] {
+					template.Spec.Variables = append(template.Spec.Variables, declared(v.Key, false))
+				}
+			}
 
-	out, err := svc.SendProviderTemplate(context.Background(), email, withRef(template, resendRef), "to@example.com")
-	if err != nil {
-		t.Fatalf("a failed read-back must not fail the send: %v", err)
-	}
-	want := emailprovider.SendEmailRenderedOutput{DeliveryID: "delivery-1", RecipientEmailAddress: "to@example.com"}
-	if out != want {
-		t.Errorf("output %+v, want %+v", out, want)
-	}
-	if prov.SendEmailCallCount != 1 || prov.GetEmailCallCount != 1 {
-		t.Errorf("SendEmail called %d times and GetEmail %d times, want 1 each", prov.SendEmailCallCount, prov.GetEmailCallCount)
+			out, err := svc.SendProviderTemplate(context.Background(), email, withRef(template, resendRef), "to@example.com")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want := tt.want
+			want.DeliveryID, want.RecipientEmailAddress = "delivery-1", "to@example.com"
+			if out != want {
+				t.Errorf("output %+v, want %+v", out, want)
+			}
+			if prov.SendEmailCallCount != 1 {
+				t.Errorf("SendEmail called %d times, want 1", prov.SendEmailCallCount)
+			}
+		})
 	}
 }
 
