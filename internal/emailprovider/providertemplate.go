@@ -13,6 +13,7 @@ import (
 	"go.miloapis.com/email-provider-resend/internal/resend"
 	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // Reasons set on an Email's Delivered condition when a send in provider
@@ -94,8 +95,12 @@ func (c *providerTemplateCache) put(id string, template GetTemplateOutput) {
 //
 // Before sending, it checks that the hosted template exists, is published, and
 // declares the same variables as the EmailTemplate. Any failure is returned as
-// a *ProviderTemplateError and nothing is sent. The output carries no rendered
-// subject or bodies, since Resend renders them.
+// a *ProviderTemplateError and nothing is sent.
+//
+// Resend renders the subject and bodies, so after a successful send they are
+// read back from Resend for the Email's status, as the inline path records
+// its own renders. A failed read-back is logged and leaves them empty: the
+// email was still accepted, so the send succeeds.
 func (s *Service) SendProviderTemplate(ctx context.Context,
 	email *notificationmiloapiscomv1alpha1.Email,
 	template *notificationmiloapiscomv1alpha1.EmailTemplate,
@@ -165,7 +170,35 @@ func (s *Service) SendProviderTemplate(ctx context.Context,
 	}
 	output.DeliveryID = providerOutput.DeliveryID
 
+	s.fillProviderRender(ctx, &output)
+
 	return output, nil
+}
+
+// providerRenderReadTimeout bounds the read-back of a sent email, so a slow
+// Resend response doesn't hold up recording the delivery.
+const providerRenderReadTimeout = 10 * time.Second
+
+// fillProviderRender sets the output's subject and bodies to what Resend
+// rendered for the sent email. It costs one Resend request per send attempt:
+// the controller skips an Email once its provider ID is recorded, but if the
+// status write fails after the send, the retry sends again under the same
+// idempotency key and reads back again. It doesn't retry a failed read-back
+// itself, so a rate-limited read-back adds no further requests; the fields
+// stay empty and the failure is logged.
+func (s *Service) fillProviderRender(ctx context.Context, output *SendEmailRenderedOutput) {
+	ctx, cancel := context.WithTimeout(ctx, providerRenderReadTimeout)
+	defer cancel()
+
+	sent, err := s.provider.GetEmail(ctx, GetEmailInput{ID: output.DeliveryID})
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Could not read the sent email back from Resend; its subject and bodies stay empty in the Email status",
+			"deliveryID", output.DeliveryID)
+		return
+	}
+	output.Subject = sent.Subject
+	output.HTMLBody = sent.HtmlBody
+	output.TextBody = sent.TextBody
 }
 
 // providerTemplateVariables returns the Email's variables as Resend should

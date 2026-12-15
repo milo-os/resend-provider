@@ -62,6 +62,12 @@ type MockEmailProvider struct {
 	GetTemplateErr       error
 	GetTemplateCallCount int
 	LastGetTemplateInput emailprovider.GetTemplateInput
+
+	// GetEmail tracking
+	GetEmailOutput    emailprovider.GetEmailOutput
+	GetEmailErr       error
+	GetEmailCallCount int
+	LastGetEmailInput emailprovider.GetEmailInput
 }
 
 func (m *MockEmailProvider) SendEmail(ctx context.Context, input emailprovider.SendEmailInput) (emailprovider.SendEmailOutput, error) {
@@ -125,4 +131,10 @@ func (m *MockEmailProvider) GetTemplate(ctx context.Context, input emailprovider
 	m.GetTemplateCallCount++
 	m.LastGetTemplateInput = input
 	return m.GetTemplateOutput, m.GetTemplateErr
+}
+
+func (m *MockEmailProvider) GetEmail(ctx context.Context, input emailprovider.GetEmailInput) (emailprovider.GetEmailOutput, error) {
+	m.GetEmailCallCount++
+	m.LastGetEmailInput = input
+	return m.GetEmailOutput, m.GetEmailErr
 }

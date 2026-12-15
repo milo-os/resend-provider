@@ -330,3 +330,20 @@ func (r *ResendEmailProvider) GetTemplate(ctx context.Context, input GetTemplate
 
 	return output, nil
 }
+
+// GetEmail satisfies the EmailProvider interface. It reads a sent email back
+// from Resend, which returns the subject and bodies it rendered.
+func (r *ResendEmailProvider) GetEmail(ctx context.Context, input GetEmailInput) (GetEmailOutput, error) {
+	output := GetEmailOutput{}
+
+	resp, err := r.client.Emails.GetWithContext(ctx, url.PathEscape(input.ID))
+	if err != nil {
+		return output, TranslateResendError(err, schema.GroupResource{Group: "resend", Resource: "emails"}, input.ID)
+	}
+
+	output.Subject = resp.Subject
+	output.HtmlBody = resp.Html
+	output.TextBody = resp.Text
+
+	return output, nil
+}
