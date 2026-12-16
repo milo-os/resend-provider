@@ -412,9 +412,12 @@ func TestGetTemplate_ParsesTemplate(t *testing.T) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"object": "template", "id": "tmpl-1", "alias": "user-welcome", "status": "published",
 			"published_at": "2026-12-01 10:00:00.000000+00",
+			"subject":      "Welcome, {{{UserName}}}", "html": "<p>Hi {{{UserName}}}</p>", "text": "Hi {{{UserName}}}",
 			"variables": []map[string]any{
 				{"id": "v1", "key": "UserName", "type": "string", "fallback_value": nil},
 				{"id": "v2", "key": "Footer", "type": "string", "fallback_value": "Thanks"},
+				{"id": "v3", "key": "Count", "type": "number", "fallback_value": 25},
+				{"id": "v4", "key": "Big", "type": "number", "fallback_value": 1e21},
 			},
 		})
 	})
@@ -429,7 +432,15 @@ func TestGetTemplate_ParsesTemplate(t *testing.T) {
 	if out.ID != "tmpl-1" || out.Alias != "user-welcome" || !out.Published {
 		t.Errorf("unexpected template %+v", out)
 	}
-	want := []TemplateVariable{{Key: "UserName", Type: "string"}, {Key: "Footer", Type: "string", HasFallback: true}}
+	if out.Subject != "Welcome, {{{UserName}}}" || out.HtmlBody != "<p>Hi {{{UserName}}}</p>" || out.TextBody != "Hi {{{UserName}}}" {
+		t.Errorf("unexpected content %+v", out)
+	}
+	want := []TemplateVariable{
+		{Key: "UserName", Type: "string"},
+		{Key: "Footer", Type: "string", HasFallback: true, Fallback: "Thanks"},
+		{Key: "Count", Type: "number", HasFallback: true, Fallback: "25"},
+		{Key: "Big", Type: "number", HasFallback: true, Fallback: "1000000000000000000000"},
+	}
 	if fmt.Sprint(out.Variables) != fmt.Sprint(want) {
 		t.Errorf("variables %+v, want %+v", out.Variables, want)
 	}
@@ -496,8 +507,6 @@ func TestSendProviderTemplate_RequestCarriesEscapedValues(t *testing.T) {
 				t.Errorf("decode request: %v", err)
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"id": "delivery-1"})
-		case r.Method == http.MethodGet && r.URL.Path == "/emails/delivery-1":
-			writeJSON(w, http.StatusOK, map[string]any{"object": "email", "id": "delivery-1"})
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -540,36 +549,38 @@ func TestSendProviderTemplate_RequestCarriesEscapedValues(t *testing.T) {
 	}
 }
 
-func TestGetEmail_ReturnsRenderedEmail(t *testing.T) {
-	var path string
+// TestSendProviderTemplate_RendersWithoutReadBack checks that a template send
+// makes exactly two Resend requests, the template lookup and the send, and
+// records the hosted template rendered with the variables Resend received.
+// Resend answers 404 for an email read back straight after the send.
+func TestSendProviderTemplate_RendersWithoutReadBack(t *testing.T) {
+	var requests []string
 	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
-		path = r.URL.EscapedPath()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"object": "email", "id": "delivery-1", "to": []string{"to@example.com"},
-			"subject": "Welcome, Ada", "html": "<p>Hi Ada</p>", "text": "Hi Ada",
-		})
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/templates/user-welcome":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"object": "template", "id": "tmpl-1", "alias": "user-welcome",
+				"published_at": "2026-12-01 10:00:00.000000+00",
+				"subject":      "Welcome, {{{UserName}}}",
+				"html":         "<p>Hi {{{UserName}}}. {{{Footer}}}</p>",
+				"text":         "Hi {{{UserName}}}. {{{Footer}}}",
+				"variables": []map[string]any{
+					{"id": "v1", "key": "UserName", "type": "string", "fallback_value": nil},
+					{"id": "v2", "key": "Footer", "type": "string", "fallback_value": "Thanks"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/emails":
+			writeJSON(w, http.StatusOK, map[string]any{"id": "delivery-1"})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			writeJSON(w, http.StatusNotFound, map[string]any{"statusCode": 404, "name": "not_found", "message": "Email not found"})
+		}
 	})
-
-	out, err := p.GetEmail(context.Background(), GetEmailInput{ID: "delivery-1"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if path != "/emails/delivery-1" {
-		t.Errorf("requested %q", path)
-	}
-	want := GetEmailOutput{Subject: "Welcome, Ada", HtmlBody: "<p>Hi Ada</p>", TextBody: "Hi Ada"}
-	if out != want {
-		t.Errorf("got %+v, want %+v", out, want)
-	}
-}
-
-// templateModeEmail returns an Email and an EmailTemplate in provider
-// template mode that match the hosted template templateModeHandler serves.
-func templateModeEmail() (*notificationmiloapiscomv1alpha1.Email, *notificationmiloapiscomv1alpha1.EmailTemplate) {
 	email := &notificationmiloapiscomv1alpha1.Email{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "welcome-1", UID: types.UID("uid-1")},
 		Spec: notificationmiloapiscomv1alpha1.EmailSpec{
-			Variables: []notificationmiloapiscomv1alpha1.EmailVariable{{Name: "UserName", Value: "Ada"}},
+			Variables: []notificationmiloapiscomv1alpha1.EmailVariable{{Name: "UserName", Value: "Ada & Co"}},
 		},
 	}
 	template := &notificationmiloapiscomv1alpha1.EmailTemplate{
@@ -583,41 +594,6 @@ func templateModeEmail() (*notificationmiloapiscomv1alpha1.Email, *notificationm
 			},
 		},
 	}
-	return email, template
-}
-
-// templateModeHandler serves a published hosted template and accepts sends;
-// readBack answers GET /emails/delivery-1 and counts the calls.
-func templateModeHandler(t *testing.T, readBacks *atomic.Int32, readBack http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/templates/user-welcome":
-			writeJSON(w, http.StatusOK, map[string]any{
-				"object": "template", "id": "tmpl-1", "alias": "user-welcome",
-				"published_at": "2026-12-01 10:00:00.000000+00",
-				"variables":    []map[string]any{{"id": "v1", "key": "UserName", "type": "string", "fallback_value": nil}},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/emails":
-			writeJSON(w, http.StatusOK, map[string]any{"id": "delivery-1"})
-		case r.Method == http.MethodGet && r.URL.Path == "/emails/delivery-1":
-			readBacks.Add(1)
-			readBack(w, r)
-		default:
-			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}
-}
-
-func TestSendProviderTemplate_FillsStatusFromResend(t *testing.T) {
-	var readBacks atomic.Int32
-	p := newTestProvider(t, templateModeHandler(t, &readBacks, func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"object": "email", "id": "delivery-1", "to": []string{"to@example.com"},
-			"subject": "Welcome, Ada", "html": "<p>Hi Ada</p>", "text": "Hi Ada",
-		})
-	}))
-	email, template := templateModeEmail()
 
 	out, err := NewService(p, "from@example.com", "").SendProviderTemplate(context.Background(), email, template, "to@example.com")
 	if err != nil {
@@ -625,37 +601,14 @@ func TestSendProviderTemplate_FillsStatusFromResend(t *testing.T) {
 	}
 	want := SendEmailRenderedOutput{
 		DeliveryID: "delivery-1", RecipientEmailAddress: "to@example.com",
-		Subject: "Welcome, Ada", HTMLBody: "<p>Hi Ada</p>", TextBody: "Hi Ada",
+		Subject:  "Welcome, Ada &amp; Co",
+		HTMLBody: "<p>Hi Ada &amp; Co. Thanks</p>",
+		TextBody: "Hi Ada &amp; Co. Thanks",
 	}
 	if out != want {
 		t.Errorf("output %+v, want %+v", out, want)
 	}
-	if readBacks.Load() != 1 {
-		t.Errorf("read back %d times, want 1", readBacks.Load())
-	}
-}
-
-// TestSendProviderTemplate_RateLimitedReadBackStillDelivers checks that a 429
-// on the read-back leaves the send accepted, and isn't retried.
-func TestSendProviderTemplate_RateLimitedReadBackStillDelivers(t *testing.T) {
-	var readBacks atomic.Int32
-	p := newTestProvider(t, templateModeHandler(t, &readBacks, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("retry-after", "1")
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{
-			"statusCode": 429, "name": "rate_limit_exceeded", "message": "Too many requests",
-		})
-	}))
-	email, template := templateModeEmail()
-
-	out, err := NewService(p, "from@example.com", "").SendProviderTemplate(context.Background(), email, template, "to@example.com")
-	if err != nil {
-		t.Fatalf("a failed read-back must not fail the send: %v", err)
-	}
-	want := SendEmailRenderedOutput{DeliveryID: "delivery-1", RecipientEmailAddress: "to@example.com"}
-	if out != want {
-		t.Errorf("output %+v, want %+v", out, want)
-	}
-	if readBacks.Load() != 1 {
-		t.Errorf("read back %d times, want 1", readBacks.Load())
+	if got := strings.Join(requests, ", "); got != "GET /templates/user-welcome, POST /emails" {
+		t.Errorf("Resend requests %q, want the template lookup and the send only", got)
 	}
 }

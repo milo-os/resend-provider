@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -97,10 +98,12 @@ func (c *providerTemplateCache) put(id string, template GetTemplateOutput) {
 // declares the same variables as the EmailTemplate. Any failure is returned as
 // a *ProviderTemplateError and nothing is sent.
 //
-// Resend renders the subject and bodies, so after a successful send they are
-// read back from Resend for the Email's status, as the inline path records
-// its own renders. A failed read-back is logged and leaves them empty: the
-// email was still accepted, so the send succeeds.
+// Resend renders the email, and can't return it straight after accepting it.
+// So after a successful send, the output's subject and bodies are rendered
+// here from the hosted template already looked up for the checks above, with
+// the same variable values Resend received. This costs no Resend request.
+// The lookup may come from the cache, up to providerTemplateCacheTTL old, so
+// a template republished within that window records its previous version.
 func (s *Service) SendProviderTemplate(ctx context.Context,
 	email *notificationmiloapiscomv1alpha1.Email,
 	template *notificationmiloapiscomv1alpha1.EmailTemplate,
@@ -170,35 +173,55 @@ func (s *Service) SendProviderTemplate(ctx context.Context,
 	}
 	output.DeliveryID = providerOutput.DeliveryID
 
-	s.fillProviderRender(ctx, &output)
+	values := providerTemplateValues(hosted.Variables, variables)
+	output.Subject = renderProviderTemplate(hosted.Subject, values)
+	output.HTMLBody = renderProviderTemplate(hosted.HtmlBody, values)
+	output.TextBody = renderProviderTemplate(hosted.TextBody, values)
+	if output.HTMLBody == "" && output.TextBody == "" {
+		logf.FromContext(ctx).Info("Resend template has no body to record; the Email status keeps empty bodies",
+			"providerTemplateID", ref.ID, "deliveryID", output.DeliveryID)
+	}
 
 	return output, nil
 }
 
-// providerRenderReadTimeout bounds the read-back of a sent email, so a slow
-// Resend response doesn't hold up recording the delivery.
-const providerRenderReadTimeout = 10 * time.Second
+// providerPlaceholder matches a Resend template variable placeholder. Resend
+// documents {{{NAME}}}; {{NAME}} is matched too, in case a template uses it.
+var providerPlaceholder = regexp.MustCompile(`\{\{\{\s*([^{}\s]+)\s*\}\}\}|\{\{\s*([^{}\s]+)\s*\}\}`)
 
-// fillProviderRender sets the output's subject and bodies to what Resend
-// rendered for the sent email. It costs one Resend request per send attempt:
-// the controller skips an Email once its provider ID is recorded, but if the
-// status write fails after the send, the retry sends again under the same
-// idempotency key and reads back again. It doesn't retry a failed read-back
-// itself, so a rate-limited read-back adds no further requests; the fields
-// stay empty and the failure is logged.
-func (s *Service) fillProviderRender(ctx context.Context, output *SendEmailRenderedOutput) {
-	ctx, cancel := context.WithTimeout(ctx, providerRenderReadTimeout)
-	defer cancel()
-
-	sent, err := s.provider.GetEmail(ctx, GetEmailInput{ID: output.DeliveryID})
-	if err != nil {
-		logf.FromContext(ctx).Error(err, "Could not read the sent email back from Resend; its subject and bodies stay empty in the Email status",
-			"deliveryID", output.DeliveryID)
-		return
+// providerTemplateValues returns the value each placeholder renders as: the
+// value sent to Resend when the Email sets the variable, otherwise the hosted
+// template's fallback, which Resend uses for a variable the send leaves out.
+func providerTemplateValues(hosted []TemplateVariable, sent map[string]string) map[string]string {
+	values := make(map[string]string, len(hosted)+len(sent))
+	for _, v := range hosted {
+		if v.HasFallback {
+			values[v.Key] = v.Fallback
+		}
 	}
-	output.Subject = sent.Subject
-	output.HTMLBody = sent.HtmlBody
-	output.TextBody = sent.TextBody
+	for name, value := range sent {
+		values[name] = value
+	}
+	return values
+}
+
+// renderProviderTemplate replaces each placeholder in content with its value,
+// the way Resend renders the email. The values are the ones Resend received,
+// so a variable value is HTML-escaped in the subject and text as well as in
+// the HTML, as it is in the email Resend sends. A placeholder with no value,
+// such as one of Resend's reserved contact variables, is left as it is.
+func renderProviderTemplate(content string, values map[string]string) string {
+	return providerPlaceholder.ReplaceAllStringFunc(content, func(placeholder string) string {
+		match := providerPlaceholder.FindStringSubmatch(placeholder)
+		name := match[1]
+		if name == "" {
+			name = match[2]
+		}
+		if value, ok := values[name]; ok {
+			return value
+		}
+		return placeholder
+	})
 }
 
 // providerTemplateVariables returns the Email's variables as Resend should
