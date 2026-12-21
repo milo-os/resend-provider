@@ -18,6 +18,8 @@
 
 * **Idempotency**: Sends the Email UID as Resend's `Idempotency-Key`, so a retry within 24 hours doesn't send the email again. Contacts and segment memberships are looked up before they're created.
 
+* **Contacts keyed by Milo user**: Each Resend contact whose Contact belongs to a User carries the `milo_user_id` property, set to the User's name, so lifecycle events that carry only a user ID can find the person. The controller sets it after every create and update with a request that carries only the property, and creates the property definition first if the account lacks it. Requests never send `unsubscribed` or `topics`, so syncing never subscribes anyone again. To set the property on contacts created before this, run `email-provider-resend backfill-contact-properties` with the manager's kubeconfig and `RESEND_API_KEY`. It only logs what it would write until you add `--apply`, and makes one Resend request per second by default (`--requests-per-second`), because Resend's limit of 10 per second is shared with transactional email. Running it again is safe.
+
 * **Status Tracking**: Kubernetes conditions for email delivery states (Pending/Delivered/Failed)
 
 * **Event Correlation**: Indexes emails by providerID for efficient webhook event processing

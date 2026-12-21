@@ -19,15 +19,19 @@ type Service struct {
 	// templates caches provider-hosted template lookups. It is a pointer so
 	// copies of the Service share it.
 	templates *providerTemplateCache
+	// properties records which contact property definitions are known to
+	// exist. It is a pointer so copies of the Service share it.
+	properties *contactPropertyDefinitions
 }
 
 // NewService creates a new Service.
 func NewService(provider EmailProvider, from, replyTo string) *Service {
 	return &Service{
-		provider:  provider,
-		from:      from,
-		replyTo:   replyTo,
-		templates: newProviderTemplateCache(),
+		provider:   provider,
+		from:       from,
+		replyTo:    replyTo,
+		templates:  newProviderTemplateCache(),
+		properties: &contactPropertyDefinitions{},
 	}
 }
 
@@ -153,14 +157,23 @@ func (s *Service) CreateContactGroupMembershipIdempotent(ctx context.Context, co
 	})
 }
 
-// CreateContact creates a contact on the email provider.
+// CreateContactIdempotent creates a contact on the email provider, or finds
+// the one that already has the Contact's address, and then sets the
+// Contact's milo_user_id property on it.
 // This is an idempotent operation.
 func (s *Service) CreateContactIdempotent(ctx context.Context, contact notificationmiloapiscomv1alpha1.Contact) (CreateContactOutput, error) {
-	return s.provider.CreateContact(ctx, CreateContactInput{
+	out, err := s.provider.CreateContact(ctx, CreateContactInput{
 		Email:      contact.Spec.Email,
 		GivenName:  contact.Spec.GivenName,
 		FamilyName: contact.Spec.FamilyName,
 	})
+	if err != nil {
+		return out, err
+	}
+	if err := s.SetContactProperties(ctx, out.ContactId, contact); err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 // DeleteContact deletes a contact on the email provider.

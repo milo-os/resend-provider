@@ -154,6 +154,20 @@ type DeleteContactOutput struct {
 	Deleted bool
 }
 
+// EnsureContactPropertyInput names a contact property definition that must
+// exist on the email provider.
+type EnsureContactPropertyInput struct {
+	Key string
+}
+
+// UpdateContactPropertiesInput sets custom properties on a contact. Only the
+// given properties change; the contact's email, name, unsubscribe flag and
+// topics are left as they are.
+type UpdateContactPropertiesInput struct {
+	ContactId  string
+	Properties map[string]string
+}
+
 // EmailProvider defines the contract every e-mail provider (Resend, SES, Mailgun, …) must fulfil.
 type EmailProvider interface {
 	SendEmail(ctx context.Context, input SendEmailInput) (SendEmailOutput, error)
@@ -165,6 +179,12 @@ type EmailProvider interface {
 	DeleteContactGroupMembership(ctx context.Context, input DeleteContactGroupMembershipInput) (DeleteContactGroupMembershipOutput, error)
 	CreateContact(ctx context.Context, input CreateContactInput) (CreateContactOutput, error)
 	DeleteContact(ctx context.Context, input DeleteContactInput) (DeleteContactOutput, error)
+	// EnsureContactProperty creates a string contact property definition
+	// unless one with that key already exists. It never changes or deletes an
+	// existing definition.
+	EnsureContactProperty(ctx context.Context, input EnsureContactPropertyInput) error
+	// UpdateContactProperties sets only the given properties on a contact.
+	UpdateContactProperties(ctx context.Context, input UpdateContactPropertiesInput) error
 	// GetTemplate returns a provider-hosted template. It returns a NotFound
 	// error when the provider has no template with that ID or alias.
 	GetTemplate(ctx context.Context, input GetTemplateInput) (GetTemplateOutput, error)
