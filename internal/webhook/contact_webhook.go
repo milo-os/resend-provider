@@ -25,6 +25,12 @@ func NewResendContactWebhookV1(k8sClient client.Client) *Webhook {
 		Handler: HandlerFunc(func(ctx context.Context, req Request) Response {
 			contactEvent := req.ContactEvent
 			log := logf.FromContext(ctx).WithName("resend-webhook")
+			if contactEvent == nil {
+				// An email event sent to this endpoint. Acknowledge it so Resend
+				// doesn't retry it.
+				log.V(1).Info("Ignoring event that is not a contact event")
+				return OkResponse()
+			}
 			log.Info("Received event", "event", contactEvent.Envelope.Type)
 
 			// Getting Contact CR by ProviderID using the indexed field
@@ -34,7 +40,8 @@ func NewResendContactWebhookV1(k8sClient client.Client) *Webhook {
 				return InternalServerErrorResponse()
 			}
 			if len(contacts.Items) == 0 {
-				log.Info("No contact found with providerID. Probably deleted.", "providerID", contactEvent.Contact.ID)
+				log.V(1).Info("Ignoring event that matches no Contact", "event", contactEvent.Envelope.Type,
+					"providerID", contactEvent.Contact.ID)
 				return OkResponse()
 			}
 			contact := &contacts.Items[0]

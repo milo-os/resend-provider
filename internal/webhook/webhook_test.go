@@ -2,10 +2,12 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -155,12 +157,53 @@ func TestNewResendWebhookV1_Endpoint(t *testing.T) {
 	}
 }
 
-func TestNewResendWebhookV1_EmailNotFound(t *testing.T) {
-	wh, _, _ := newWebhook(t)
+// An untagged event from our sender that matches no Email, such as one for an
+// automation or broadcast email, is acknowledged so Resend stops retrying it.
+func TestNewResendWebhookV1_EmailNotFoundAcknowledged(t *testing.T) {
+	email := newEmail("other", "provider-other")
+	wh, k8sClient, reader := newWebhook(t, email)
 
 	resp := wh.Handler.Handle(context.TODO(), Request{EmailEvent: deliveredEvent("provider-1", nil)})
-	if resp.HttpStatus != http.StatusNotFound {
-		t.Fatalf("expected %d got %d", http.StatusNotFound, resp.HttpStatus)
+	if resp.HttpStatus != http.StatusOK {
+		t.Fatalf("expected %d got %d", http.StatusOK, resp.HttpStatus)
+	}
+	if reader.pages == 0 {
+		t.Fatalf("expected a search")
+	}
+	assertUnchanged(t, k8sClient, email)
+}
+
+func TestNewResendWebhookV1_NoEmailEventAcknowledged(t *testing.T) {
+	wh, _, _ := newWebhook(t)
+	resp := wh.Handler.Handle(context.TODO(), Request{ContactEvent: &resend.ParsedContactEvent{}})
+	if resp.HttpStatus != http.StatusOK {
+		t.Fatalf("expected %d got %d", http.StatusOK, resp.HttpStatus)
+	}
+}
+
+// failingReader fails every read, as the API server does when it is down.
+type failingReader struct{ crtclient.Reader }
+
+func (failingReader) Get(context.Context, crtclient.ObjectKey, crtclient.Object, ...crtclient.GetOption) error {
+	return errors.New("apiserver unavailable")
+}
+
+func (failingReader) List(context.Context, crtclient.ObjectList, ...crtclient.ListOption) error {
+	return errors.New("apiserver unavailable")
+}
+
+// API server errors are refused with 500 so Resend retries the event.
+func TestNewResendWebhookV1_ReadErrorRetried(t *testing.T) {
+	email := newEmail("email-1", "provider-1")
+	wh := NewResendEmailWebhookV1(nil, failingReader{}, testSender)
+	for name, tags := range map[string]resend.Tags{
+		"tagged":   resend.EmailRefTags(email.Namespace, email.Name),
+		"untagged": nil,
+	} {
+		resp := wh.Handler.Handle(context.TODO(), Request{EmailEvent: deliveredEvent("provider-1", tags)})
+		if resp.HttpStatus != http.StatusInternalServerError {
+			t.Fatalf("%s: expected %d got %d", name, http.StatusInternalServerError, resp.HttpStatus)
+		}
 	}
 }
 
@@ -192,8 +235,8 @@ func TestNewResendWebhookV1_TaggedEvent(t *testing.T) {
 }
 
 // A tag that names an Email whose provider ID differs from the event's must
-// be refused, not recorded on the named Email or on the Email that does have
-// that provider ID.
+// not be recorded on the named Email or on the Email that does have that
+// provider ID. It is acknowledged, since retrying it can't make it match.
 func TestNewResendWebhookV1_TaggedEventProviderIDMismatchRefused(t *testing.T) {
 	named := newEmail("named", "provider-named")
 	owner := newEmail("owner", "provider-owner")
@@ -201,8 +244,8 @@ func TestNewResendWebhookV1_TaggedEventProviderIDMismatchRefused(t *testing.T) {
 
 	tags := resend.EmailRefTags(named.Namespace, named.Name)
 	resp := wh.Handler.Handle(context.TODO(), Request{EmailEvent: deliveredEvent("provider-owner", tags)})
-	if resp.HttpStatus != http.StatusNotFound {
-		t.Fatalf("expected %d got %d", http.StatusNotFound, resp.HttpStatus)
+	if resp.HttpStatus != http.StatusOK {
+		t.Fatalf("expected %d got %d", http.StatusOK, resp.HttpStatus)
 	}
 	if reader.pages != 0 {
 		t.Fatalf("refused tagged event should not fall back to listing, listed %d pages", reader.pages)
@@ -216,8 +259,8 @@ func TestNewResendWebhookV1_TaggedEmailMissing(t *testing.T) {
 
 	tags := resend.EmailRefTags("milo-system", "deleted")
 	resp := wh.Handler.Handle(context.TODO(), Request{EmailEvent: deliveredEvent("provider-xyz", tags)})
-	if resp.HttpStatus != http.StatusNotFound {
-		t.Fatalf("expected %d got %d", http.StatusNotFound, resp.HttpStatus)
+	if resp.HttpStatus != http.StatusOK {
+		t.Fatalf("expected %d got %d", http.StatusOK, resp.HttpStatus)
 	}
 	if reader.pages != 0 {
 		t.Fatalf("tagged event should not list emails, listed %d pages", reader.pages)
@@ -372,6 +415,12 @@ func TestNewResendWebhookV1_DeliveryStatusOnlyMovesForward(t *testing.T) {
 		{"bounced then sent keeps the bounce",
 			[]resend.EmailEventType{resend.EventTypeBounced, resend.EventTypeSent},
 			metav1.ConditionFalse, failed},
+		{"suppressed is failed",
+			[]resend.EmailEventType{resend.EventTypeSent, resend.EventTypeSuppressed},
+			metav1.ConditionFalse, failed},
+		{"suppressed then sent stays failed",
+			[]resend.EmailEventType{resend.EventTypeSuppressed, resend.EventTypeSent},
+			metav1.ConditionFalse, failed},
 		{"sent then delivered is delivered",
 			[]resend.EmailEventType{resend.EventTypeSent, resend.EventTypeDelivered},
 			metav1.ConditionTrue, delivered},
@@ -413,14 +462,14 @@ func TestNewResendWebhookV1_LateEventRecorded(t *testing.T) {
 }
 
 // The sequence seen in production on 12 October 2026 (#38): Resend's first
-// events arrive before the controller records the provider ID, are refused,
-// and are retried in reverse order.
+// events arrive before the controller records the provider ID, are refused
+// with 409 so Resend retries them, and are retried in reverse order.
 func TestNewResendWebhookV1_ProductionRetrySequenceEndsDelivered(t *testing.T) {
 	email := newEmail("suspicious-login", "")
 	wh, k8sClient, _ := newWebhook(t, email)
 
-	handle(t, wh, taggedEvent(resend.EventTypeSent, email), http.StatusNotFound)
-	handle(t, wh, taggedEvent(resend.EventTypeDelivered, email), http.StatusNotFound)
+	handle(t, wh, taggedEvent(resend.EventTypeSent, email), http.StatusConflict)
+	handle(t, wh, taggedEvent(resend.EventTypeDelivered, email), http.StatusConflict)
 
 	// The controller records the provider ID after the send.
 	sent := getEmail(t, k8sClient, email.Namespace, email.Name)
@@ -440,4 +489,39 @@ func TestNewResendWebhookV1_ProductionRetrySequenceEndsDelivered(t *testing.T) {
 
 	assertDeliveredCondition(t, getEmail(t, k8sClient, email.Namespace, email.Name),
 		metav1.ConditionTrue, notificationv1alpha1.EmailDeliveredReason)
+}
+
+// Resend's email.suppressed means the email was never sent because the
+// recipient is on a suppression list (#25). It marks the Email failed and
+// records a Warning Event naming the suppression list.
+func TestNewResendWebhookV1_SuppressedMarksEmailFailed(t *testing.T) {
+	email := newEmail("suppressed", orderedProviderID)
+	wh, k8sClient, _ := newWebhook(t, email)
+
+	event := taggedEvent(resend.EventTypeSuppressed, email)
+	event.Suppressed = &resend.Suppressed{Type: "OnAccountSuppressionList", Message: "suppressed"}
+	handle(t, wh, event, http.StatusOK)
+
+	got := getEmail(t, k8sClient, email.Namespace, email.Name)
+	assertDeliveredCondition(t, got, metav1.ConditionFalse, notificationv1alpha1.EmailDeliveryFailedReason)
+	cond := meta.FindStatusCondition(got.Status.Conditions, notificationv1alpha1.EmailDeliveredCondition)
+	if !strings.Contains(cond.Message, "email.suppressed") || !strings.Contains(cond.Message, "OnAccountSuppressionList") {
+		t.Fatalf("condition message does not describe the suppression: %q", cond.Message)
+	}
+
+	evList := &eventsv1.EventList{}
+	if err := k8sClient.List(context.TODO(), evList); err != nil {
+		t.Fatalf("failed to list events: %v", err)
+	}
+	if len(evList.Items) != 1 || evList.Items[0].Type != corev1.EventTypeWarning {
+		t.Fatalf("expected 1 Warning event, got %+v", evList.Items)
+	}
+}
+
+// A suppressed event for mail with no Email is acknowledged like any other.
+func TestNewResendWebhookV1_SuppressedUnmatchedAcknowledged(t *testing.T) {
+	wh, _, _ := newWebhook(t)
+	event := deliveredEvent("provider-unknown", nil)
+	event.Envelope.Type = resend.EventTypeSuppressed
+	handle(t, wh, event, http.StatusOK)
 }

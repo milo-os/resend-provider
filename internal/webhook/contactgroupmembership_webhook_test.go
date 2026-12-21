@@ -127,3 +127,12 @@ func TestNewResendContactWebhookV1_SuccessPath(t *testing.T) {
 		t.Fatalf("expected at least 1 event recorded, got 0")
 	}
 }
+
+// An email event sent to the contact endpoint is acknowledged, not a panic.
+func TestNewResendContactWebhookV1_NoContactEventAcknowledged(t *testing.T) {
+	wh := NewResendContactWebhookV1(nil)
+	resp := wh.Handler.Handle(context.TODO(), Request{EmailEvent: &resend.ParsedEvent{}})
+	if resp.HttpStatus != http.StatusOK {
+		t.Fatalf("expected %d got %d", http.StatusOK, resp.HttpStatus)
+	}
+}
