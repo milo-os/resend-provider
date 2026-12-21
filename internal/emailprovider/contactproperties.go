@@ -58,6 +58,35 @@ func (d *contactPropertyDefinitions) forget(key string) {
 	delete(d.ensured, key)
 }
 
+// definitions returns the Service's shared record of property definitions,
+// or a fresh one for a Service built without NewService.
+func (s *Service) definitions() *contactPropertyDefinitions {
+	if s.properties == nil {
+		return &contactPropertyDefinitions{}
+	}
+	return s.properties
+}
+
+// ensureDefinitions makes sure every key in properties has a definition.
+func (s *Service) ensureDefinitions(ctx context.Context, properties map[string]string) error {
+	definitions := s.definitions()
+	for key := range properties {
+		if err := definitions.ensure(ctx, s.provider, key); err != nil {
+			return fmt.Errorf("failed to ensure contact property %s: %w", key, err)
+		}
+	}
+	return nil
+}
+
+// forgetDefinitions makes the next write check the definitions of properties
+// again, because a write that failed may have failed for want of one.
+func (s *Service) forgetDefinitions(properties map[string]string) {
+	definitions := s.definitions()
+	for key := range properties {
+		definitions.forget(key)
+	}
+}
+
 // SetContactProperties sets contact's custom properties on the provider
 // contact contactID, creating their definitions first if they are missing.
 // The update carries only the properties, so the contact's unsubscribe flag
@@ -67,15 +96,8 @@ func (s *Service) SetContactProperties(ctx context.Context, contactID string, co
 	if len(properties) == 0 || contactID == "" {
 		return nil
 	}
-	definitions := s.properties
-	if definitions == nil {
-		// A Service built without NewService checks every time.
-		definitions = &contactPropertyDefinitions{}
-	}
-	for key := range properties {
-		if err := definitions.ensure(ctx, s.provider, key); err != nil {
-			return fmt.Errorf("failed to ensure contact property %s: %w", key, err)
-		}
+	if err := s.ensureDefinitions(ctx, properties); err != nil {
+		return err
 	}
 	if err := s.provider.UpdateContactProperties(ctx, UpdateContactPropertiesInput{
 		ContactId:  contactID,
@@ -83,9 +105,7 @@ func (s *Service) SetContactProperties(ctx context.Context, contactID string, co
 	}); err != nil {
 		// The definition may have been deleted since it was checked, so check
 		// it again on the next attempt.
-		for key := range properties {
-			definitions.forget(key)
-		}
+		s.forgetDefinitions(properties)
 		return fmt.Errorf("failed to set contact properties: %w", err)
 	}
 	return nil

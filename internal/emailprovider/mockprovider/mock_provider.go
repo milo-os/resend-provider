@@ -65,6 +65,23 @@ type MockEmailProvider struct {
 	UpdateContactPropertiesErr    error
 	UpdateContactPropertiesInputs []emailprovider.UpdateContactPropertiesInput
 
+	// GetContact tracking
+	GetContactOutput emailprovider.GetContactOutput
+	GetContactErr    error
+	GetContactInputs []emailprovider.GetContactInput
+
+	// ListContactTopics tracking
+	ListContactTopicsOutput []emailprovider.TopicSubscription
+	ListContactTopicsErr    error
+
+	// UpdateContactTopics tracking
+	UpdateContactTopicsErr    error
+	UpdateContactTopicsInputs []emailprovider.UpdateContactTopicsInput
+
+	// UpdateContact tracking
+	UpdateContactErr    error
+	UpdateContactInputs []emailprovider.UpdateContactInput
+
 	// GetTemplate tracking
 	GetTemplateOutput    emailprovider.GetTemplateOutput
 	GetTemplateErr       error
@@ -143,4 +160,23 @@ func (m *MockEmailProvider) EnsureContactProperty(ctx context.Context, input ema
 func (m *MockEmailProvider) UpdateContactProperties(ctx context.Context, input emailprovider.UpdateContactPropertiesInput) error {
 	m.UpdateContactPropertiesInputs = append(m.UpdateContactPropertiesInputs, input)
 	return m.UpdateContactPropertiesErr
+}
+
+func (m *MockEmailProvider) GetContact(ctx context.Context, input emailprovider.GetContactInput) (emailprovider.GetContactOutput, error) {
+	m.GetContactInputs = append(m.GetContactInputs, input)
+	return m.GetContactOutput, m.GetContactErr
+}
+
+func (m *MockEmailProvider) ListContactTopics(ctx context.Context, input emailprovider.ListContactTopicsInput) ([]emailprovider.TopicSubscription, error) {
+	return m.ListContactTopicsOutput, m.ListContactTopicsErr
+}
+
+func (m *MockEmailProvider) UpdateContactTopics(ctx context.Context, input emailprovider.UpdateContactTopicsInput) error {
+	m.UpdateContactTopicsInputs = append(m.UpdateContactTopicsInputs, input)
+	return m.UpdateContactTopicsErr
+}
+
+func (m *MockEmailProvider) UpdateContact(ctx context.Context, input emailprovider.UpdateContactInput) error {
+	m.UpdateContactInputs = append(m.UpdateContactInputs, input)
+	return m.UpdateContactErr
 }

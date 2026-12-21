@@ -268,18 +268,26 @@ func (r *ResendEmailProvider) CreateContact(ctx context.Context, input CreateCon
 	switch {
 	case err == nil && existing.Id != "":
 		output.ContactId = existing.Id
+		output.Existing = true
 		return output, nil
 	case err != nil && !apierrors.IsNotFound(TranslateResendError(err, schema.GroupResource{Group: "resend", Resource: "contacts"}, input.Email)):
 		return output, fmt.Errorf("failed to look up contact using resend: %w", err)
 	}
 
-	// Unsubscribed is left false, which the SDK omits, and no topics are
-	// sent, so creating a contact never sets anyone's subscription choices.
-	resp, err := r.client.Contacts.CreateWithContext(ctx, &resend.CreateContactRequest{
-		Email:     input.Email,
-		FirstName: input.GivenName,
-		LastName:  input.FamilyName,
-	})
+	// The SDK omits Unsubscribed when it is false, and topics and
+	// properties when empty, so a create carries subscription choices only
+	// when they are copied from a contact's old address.
+	request := &resend.CreateContactRequest{
+		Email:        input.Email,
+		FirstName:    input.GivenName,
+		LastName:     input.FamilyName,
+		Unsubscribed: input.Unsubscribed,
+		Topics:       topicUpdates(input.Topics),
+	}
+	if len(input.Properties) > 0 {
+		request.Properties = anyProperties(input.Properties)
+	}
+	resp, err := r.client.Contacts.CreateWithContext(ctx, request)
 	if err != nil {
 		return output, fmt.Errorf("failed to create contact using resend: %w", err)
 	}
@@ -362,18 +370,111 @@ func (r *ResendEmailProvider) contactPropertyExists(ctx context.Context, key str
 // names and sends unsubscribed only when SetUnsubscribed is called, which this
 // provider never does.
 func (r *ResendEmailProvider) UpdateContactProperties(ctx context.Context, input UpdateContactPropertiesInput) error {
-	properties := make(map[string]any, len(input.Properties))
-	for key, value := range input.Properties {
-		properties[key] = value
-	}
 	_, err := r.client.Contacts.UpdateWithContext(ctx, &resend.UpdateContactRequest{
 		Id:         input.ContactId,
-		Properties: properties,
+		Properties: anyProperties(input.Properties),
 	})
 	if err != nil {
 		return TranslateResendError(err, schema.GroupResource{Group: "resend", Resource: "contacts"}, input.ContactId)
 	}
 	return nil
+}
+
+// GetContact satisfies the EmailProvider interface. Property values that are
+// not strings are left out; Resend returns only strings.
+func (r *ResendEmailProvider) GetContact(ctx context.Context, input GetContactInput) (GetContactOutput, error) {
+	resp, err := r.client.Contacts.GetWithContext(ctx, &resend.GetContactOptions{Id: url.PathEscape(input.ID)})
+	if err != nil {
+		return GetContactOutput{}, TranslateResendError(err, schema.GroupResource{Group: "resend", Resource: "contacts"}, input.ID)
+	}
+	output := GetContactOutput{
+		ContactId:    resp.Id,
+		Email:        resp.Email,
+		Unsubscribed: resp.Unsubscribed,
+	}
+	for key, value := range resp.Properties {
+		if str, ok := value.(string); ok {
+			if output.Properties == nil {
+				output.Properties = map[string]string{}
+			}
+			output.Properties[key] = str
+		}
+	}
+	return output, nil
+}
+
+// ListContactTopics satisfies the EmailProvider interface, following
+// Resend's pagination.
+func (r *ResendEmailProvider) ListContactTopics(ctx context.Context, input ListContactTopicsInput) ([]TopicSubscription, error) {
+	var topics []TopicSubscription
+	limit := contactGroupsPageSize
+	options := &resend.ListOptions{Limit: &limit}
+	for {
+		resp, err := r.client.Contacts.Topics.ListWithOptions(ctx, input.ContactId, options)
+		if err != nil {
+			return nil, TranslateResendError(err, schema.GroupResource{Group: "resend", Resource: "contacts"}, input.ContactId)
+		}
+		for _, topic := range resp.Data {
+			topics = append(topics, TopicSubscription{ID: topic.Id, Subscription: topic.Subscription})
+		}
+		if !resp.HasMore || len(resp.Data) == 0 {
+			return topics, nil
+		}
+		after := resp.Data[len(resp.Data)-1].Id
+		options = &resend.ListOptions{Limit: &limit, After: &after}
+	}
+}
+
+// UpdateContactTopics satisfies the EmailProvider interface.
+func (r *ResendEmailProvider) UpdateContactTopics(ctx context.Context, input UpdateContactTopicsInput) error {
+	_, err := r.client.Contacts.Topics.UpdateWithContext(ctx, &resend.UpdateContactTopicsRequest{
+		Id:     input.ContactId,
+		Topics: topicUpdates(input.Topics),
+	})
+	if err != nil {
+		return TranslateResendError(err, schema.GroupResource{Group: "resend", Resource: "contacts"}, input.ContactId)
+	}
+	return nil
+}
+
+// UpdateContact satisfies the EmailProvider interface. SetUnsubscribed is
+// called only to unsubscribe, so the request never carries
+// unsubscribed=false.
+func (r *ResendEmailProvider) UpdateContact(ctx context.Context, input UpdateContactInput) error {
+	request := &resend.UpdateContactRequest{
+		Id:        input.ContactId,
+		FirstName: input.GivenName,
+		LastName:  input.FamilyName,
+	}
+	if len(input.Properties) > 0 {
+		request.Properties = anyProperties(input.Properties)
+	}
+	if input.Unsubscribe {
+		request.SetUnsubscribed(true)
+	}
+	if _, err := r.client.Contacts.UpdateWithContext(ctx, request); err != nil {
+		return TranslateResendError(err, schema.GroupResource{Group: "resend", Resource: "contacts"}, input.ContactId)
+	}
+	return nil
+}
+
+func topicUpdates(topics []TopicSubscription) []resend.TopicSubscriptionUpdate {
+	if len(topics) == 0 {
+		return nil
+	}
+	updates := make([]resend.TopicSubscriptionUpdate, 0, len(topics))
+	for _, topic := range topics {
+		updates = append(updates, resend.TopicSubscriptionUpdate{Id: topic.ID, Subscription: topic.Subscription})
+	}
+	return updates
+}
+
+func anyProperties(properties map[string]string) map[string]any {
+	out := make(map[string]any, len(properties))
+	for key, value := range properties {
+		out[key] = value
+	}
+	return out
 }
 
 // GetTemplate satisfies the EmailProvider interface. It looks the template up

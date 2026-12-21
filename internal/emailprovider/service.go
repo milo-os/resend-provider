@@ -182,26 +182,3 @@ func (s *Service) DeleteContact(ctx context.Context, contact notificationmiloapi
 		ContactId: contact.Status.ProviderID,
 	})
 }
-
-// UpdateContactIdempotent updates a contact on the email provider.
-// Resend can't change a contact's email address, so it creates the contact for
-// the new address and, if deleteOld is true, first deletes the old one. The
-// caller passes false when another Contact still uses the old Resend contact.
-// This is an idempotent operation.
-func (s *Service) UpdateContactIdempotent(ctx context.Context, contact notificationmiloapiscomv1alpha1.Contact, deleteOld bool) (CreateContactOutput, error) {
-	if !deleteOld {
-		return s.CreateContactIdempotent(ctx, contact)
-	}
-	deleted, err := s.DeleteContact(ctx, contact)
-	if err != nil {
-		if !errors.IsNotFound(err) {
-			return CreateContactOutput{}, fmt.Errorf("failed to delete contact during update: %w", err)
-		}
-		return s.CreateContactIdempotent(ctx, contact)
-	}
-
-	if !deleted.Deleted {
-		return CreateContactOutput{}, fmt.Errorf("failed to delete contact during update")
-	}
-	return s.CreateContactIdempotent(ctx, contact)
-}
