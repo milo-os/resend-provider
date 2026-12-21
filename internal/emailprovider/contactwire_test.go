@@ -53,16 +53,16 @@ func TestCreateContact_CopySendsChoices(t *testing.T) {
 		t.Fatalf("create body lacks the copied choices: %v", body)
 	}
 	if props, _ := body["properties"].(map[string]any); props[MiloUserIDProperty] != "user-1" {
-		t.Fatalf("create body lacks properties: %v", body)
+		t.Fatalf("create body lacks Properties: %v", body)
 	}
 }
 
 func TestCreateContact_ExistingIsReported(t *testing.T) {
 	p := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"id": "contact-existing", "email": newAddress})
+		writeJSON(w, http.StatusOK, map[string]any{"id": existingContactID, "email": newAddress})
 	})
 	out, err := p.CreateContact(context.Background(), CreateContactInput{Email: newAddress, Unsubscribed: true})
-	if err != nil || !out.Existing || out.ContactId != "contact-existing" {
+	if err != nil || !out.Existing || out.ContactId != existingContactID {
 		t.Fatalf("CreateContact = %+v, %v", out, err)
 	}
 }
@@ -91,7 +91,7 @@ func TestUpdateContact_UnsubscribedOnlyEverTrue(t *testing.T) {
 				t.Fatalf("unsubscribed = %v, want %v; body %v", body["unsubscribed"], tc.want, body)
 			}
 			if _, ok := body["topics"]; ok {
-				t.Fatalf("update carries topics: %v", body)
+				t.Fatalf("update carries Topics: %v", body)
 			}
 		})
 	}

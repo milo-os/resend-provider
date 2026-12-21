@@ -10,70 +10,99 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 )
 
-// UpdateContactIdempotent brings the provider contact in line with a changed
-// Contact and returns the ID of the provider contact the Contact should now
-// point to. The caller passes deleteOld=false when another Contact still uses
-// the old provider contact.
+// ContactUpdate is the result of UpdateContact.
+type ContactUpdate struct {
+	// ContactID is the provider contact the Contact should now point to.
+	ContactID string
+	// MovedFrom is the provider contact the person's choices were copied
+	// from, when the address changed. The caller deletes it once the Contact
+	// points to ContactID. It is empty when nothing moved.
+	MovedFrom string
+}
+
+// UpdateContact brings the provider contact in line with a changed Contact.
+// It never deletes a contact: the caller records the new contact on the
+// Contact first and then deletes ContactUpdate.MovedFrom, so a failure at
+// any point leaves the person's opt-outs on a contact the Contact can still
+// reach.
+//
+// pendingSource is a contact a move from an earlier reconcile left for
+// deletion. It is the source of the person's choices if the contact the
+// Contact points to is gone from Resend. Pass "" when there is none.
 //
 // When the address is unchanged, the contact is updated in place. A name
 // cleared on the Contact stays set in Resend, because the SDK leaves empty
 // names out of the request.
 //
 // Resend can't change a contact's address, so for a new address the person's
-// choices move to a contact for that address, in this order:
+// choices are copied:
 //
-//  1. Read the old contact's unsubscribe flag, topic subscriptions and
+//  1. Read the source contact's unsubscribe flag, topic subscriptions and
 //     properties.
 //  2. Create the new contact with all of them in one request. If a contact
-//     with the new address already exists, unsubscribe it if the old one was,
-//     opt it out of every topic the old one opted out of, and copy the
+//     with the new address already exists, unsubscribe it if the source was,
+//     opt it out of every topic the source opted out of, and copy the
 //     properties. Nothing on it is ever subscribed or opted in.
-//  3. Delete the old contact.
 //
-// The old contact is deleted only after the new one holds every opt-out, so a
-// failure or crash at any step leaves at least one contact with them, and the
-// Contact keeps pointing at the old one until the update succeeds. Running it
-// again repeats only what is left: a new contact from an earlier attempt is
-// found by address and its opt-outs are already set, and an old contact
-// already deleted is treated as moved.
-func (s *Service) UpdateContactIdempotent(
-	ctx context.Context, contact notificationmiloapiscomv1alpha1.Contact, deleteOld bool,
-) (CreateContactOutput, error) {
-	oldID := contact.Status.ProviderID
-	if oldID == "" {
-		return s.CreateContactIdempotent(ctx, contact)
-	}
-
-	old, err := s.provider.GetContact(ctx, GetContactInput{ID: oldID})
-	if errors.IsNotFound(err) {
-		// An earlier attempt already deleted the old contact, after the new
-		// one had its choices, or the contact was deleted in Resend. Either
-		// way there is nothing left to copy.
-		return s.CreateContactIdempotent(ctx, contact)
-	}
+// Running it again repeats only what is left: a new contact from an earlier
+// attempt is found by address and its opt-outs are already set.
+func (s *Service) UpdateContact(
+	ctx context.Context, contact notificationmiloapiscomv1alpha1.Contact, pendingSource string,
+) (ContactUpdate, error) {
+	sourceID, source, found, err := s.findSource(ctx, contact.Status.ProviderID, pendingSource)
 	if err != nil {
-		return CreateContactOutput{}, fmt.Errorf("failed to read contact before update: %w", err)
+		return ContactUpdate{}, err
+	}
+	if !found {
+		// Neither contact is left, so there is nothing to copy.
+		out, err := s.CreateContactIdempotent(ctx, contact)
+		return ContactUpdate{ContactID: out.ContactId}, err
 	}
 
-	if strings.EqualFold(old.Email, contact.Spec.Email) {
-		return s.updateContactInPlace(ctx, oldID, contact)
+	if strings.EqualFold(source.Email, contact.Spec.Email) {
+		out, err := s.updateContactInPlace(ctx, sourceID, contact)
+		return ContactUpdate{ContactID: out.ContactId}, err
 	}
 
-	out, err := s.copyContact(ctx, oldID, old, contact)
+	out, err := s.copyContact(ctx, sourceID, source, contact)
 	if err != nil {
-		return CreateContactOutput{}, err
+		return ContactUpdate{}, err
 	}
+	return ContactUpdate{ContactID: out.ContactId, MovedFrom: sourceID}, nil
+}
 
-	if deleteOld {
-		deleted, err := s.provider.DeleteContact(ctx, DeleteContactInput{ContactId: oldID})
-		if err != nil && !errors.IsNotFound(err) {
-			return CreateContactOutput{}, fmt.Errorf("failed to delete old contact after copying it: %w", err)
+// findSource reads the contact the Contact points to, or pendingSource when
+// that one is gone.
+func (s *Service) findSource(
+	ctx context.Context, currentID, pendingSource string,
+) (string, GetContactOutput, bool, error) {
+	for _, id := range []string{currentID, pendingSource} {
+		if id == "" {
+			continue
 		}
-		if err == nil && !deleted.Deleted {
-			return CreateContactOutput{}, fmt.Errorf("failed to delete old contact after copying it")
+		contact, err := s.provider.GetContact(ctx, GetContactInput{ID: id})
+		if errors.IsNotFound(err) {
+			continue
 		}
+		if err != nil {
+			return "", GetContactOutput{}, false, fmt.Errorf("failed to read contact before update: %w", err)
+		}
+		return id, contact, true, nil
 	}
-	return out, nil
+	return "", GetContactOutput{}, false, nil
+}
+
+// DeleteContactByID deletes a provider contact. A contact already gone
+// counts as deleted.
+func (s *Service) DeleteContactByID(ctx context.Context, contactID string) error {
+	deleted, err := s.provider.DeleteContact(ctx, DeleteContactInput{ContactId: contactID})
+	if err != nil && !errors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete contact: %w", err)
+	}
+	if err == nil && !deleted.Deleted {
+		return fmt.Errorf("failed to delete contact")
+	}
+	return nil
 }
 
 // updateContactInPlace updates the name and properties of the contact the
