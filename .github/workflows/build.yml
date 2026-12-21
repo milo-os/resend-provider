@@ -52,7 +52,7 @@ jobs:
     with:
       bundle-name: ghcr.io/milo-os/resend-provider-kustomize
       bundle-path: config
-      image-overlays: config/base
+      image-overlays: config/base,config/components/lifecycle-intake
       image-name: ghcr.io/milo-os/resend-provider
       debug: true
     secrets: inherit
