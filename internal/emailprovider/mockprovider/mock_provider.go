@@ -57,6 +57,14 @@ type MockEmailProvider struct {
 	DeleteContactCallCount int
 	LastDeleteContactInput emailprovider.DeleteContactInput
 
+	// EnsureContactProperty tracking
+	EnsureContactPropertyErr    error
+	EnsureContactPropertyInputs []emailprovider.EnsureContactPropertyInput
+
+	// UpdateContactProperties tracking
+	UpdateContactPropertiesErr    error
+	UpdateContactPropertiesInputs []emailprovider.UpdateContactPropertiesInput
+
 	// GetTemplate tracking
 	GetTemplateOutput    emailprovider.GetTemplateOutput
 	GetTemplateErr       error
@@ -125,4 +133,14 @@ func (m *MockEmailProvider) GetTemplate(ctx context.Context, input emailprovider
 	m.GetTemplateCallCount++
 	m.LastGetTemplateInput = input
 	return m.GetTemplateOutput, m.GetTemplateErr
+}
+
+func (m *MockEmailProvider) EnsureContactProperty(ctx context.Context, input emailprovider.EnsureContactPropertyInput) error {
+	m.EnsureContactPropertyInputs = append(m.EnsureContactPropertyInputs, input)
+	return m.EnsureContactPropertyErr
+}
+
+func (m *MockEmailProvider) UpdateContactProperties(ctx context.Context, input emailprovider.UpdateContactPropertiesInput) error {
+	m.UpdateContactPropertiesInputs = append(m.UpdateContactPropertiesInputs, input)
+	return m.UpdateContactPropertiesErr
 }

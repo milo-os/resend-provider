@@ -273,11 +273,12 @@ func (r *ResendEmailProvider) CreateContact(ctx context.Context, input CreateCon
 		return output, fmt.Errorf("failed to look up contact using resend: %w", err)
 	}
 
+	// Unsubscribed is left false, which the SDK omits, and no topics are
+	// sent, so creating a contact never sets anyone's subscription choices.
 	resp, err := r.client.Contacts.CreateWithContext(ctx, &resend.CreateContactRequest{
-		Email:        input.Email,
-		FirstName:    input.GivenName,
-		LastName:     input.FamilyName,
-		Unsubscribed: false,
+		Email:     input.Email,
+		FirstName: input.GivenName,
+		LastName:  input.FamilyName,
 	})
 	if err != nil {
 		return output, fmt.Errorf("failed to create contact using resend: %w", err)
@@ -301,6 +302,78 @@ func (r *ResendEmailProvider) DeleteContact(ctx context.Context, input DeleteCon
 
 	output.Deleted = resp.Deleted
 	return output, nil
+}
+
+// EnsureContactProperty satisfies the EmailProvider interface. It lists the
+// account's contact properties and creates the key as a string property if it
+// is missing. If the create fails, for example because another process created
+// the key first, the list is read again and the key being there counts as
+// success.
+func (r *ResendEmailProvider) EnsureContactProperty(ctx context.Context, input EnsureContactPropertyInput) error {
+	exists, err := r.contactPropertyExists(ctx, input.Key)
+	if err != nil {
+		return fmt.Errorf("failed to list contact properties using resend: %w", err)
+	}
+	if exists {
+		return nil
+	}
+
+	_, createErr := r.client.Contacts.Properties.CreateWithContext(ctx, &resend.CreateContactPropertyRequest{
+		Key:  input.Key,
+		Type: "string",
+		// The fallback must match the type, so an empty string rather than null.
+		FallbackValue: "",
+	})
+	if createErr == nil {
+		return nil
+	}
+	exists, err = r.contactPropertyExists(ctx, input.Key)
+	if err == nil && exists {
+		return nil
+	}
+	return fmt.Errorf("failed to create contact property %q using resend: %w", input.Key, createErr)
+}
+
+// contactPropertyExists reports whether the account has a contact property
+// with the given key, following Resend's pagination.
+func (r *ResendEmailProvider) contactPropertyExists(ctx context.Context, key string) (bool, error) {
+	limit := contactGroupsPageSize
+	options := &resend.ListOptions{Limit: &limit}
+	for {
+		resp, err := r.client.Contacts.Properties.ListWithOptions(ctx, options)
+		if err != nil {
+			return false, err
+		}
+		for _, property := range resp.Data {
+			if property.Key == key {
+				return true, nil
+			}
+		}
+		if !resp.HasMore || len(resp.Data) == 0 {
+			return false, nil
+		}
+		after := resp.Data[len(resp.Data)-1].Id
+		options = &resend.ListOptions{Limit: &limit, After: &after}
+	}
+}
+
+// UpdateContactProperties satisfies the EmailProvider interface. The request
+// carries only the contact ID and the properties: the SDK leaves out empty
+// names and sends unsubscribed only when SetUnsubscribed is called, which this
+// provider never does.
+func (r *ResendEmailProvider) UpdateContactProperties(ctx context.Context, input UpdateContactPropertiesInput) error {
+	properties := make(map[string]any, len(input.Properties))
+	for key, value := range input.Properties {
+		properties[key] = value
+	}
+	_, err := r.client.Contacts.UpdateWithContext(ctx, &resend.UpdateContactRequest{
+		Id:         input.ContactId,
+		Properties: properties,
+	})
+	if err != nil {
+		return TranslateResendError(err, schema.GroupResource{Group: "resend", Resource: "contacts"}, input.ContactId)
+	}
+	return nil
 }
 
 // GetTemplate satisfies the EmailProvider interface. It looks the template up

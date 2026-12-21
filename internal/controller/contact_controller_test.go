@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
@@ -88,6 +89,48 @@ var _ = ginkgo.Describe("ContactController", func() {
 			// provider call assertions
 			gomega.Expect(prov.CreateContactCallCount).To(gomega.Equal(1))
 			gomega.Expect(fetched.Status.ProviderID).To(gomega.Equal("c-123"))
+		})
+	})
+
+	ginkgo.Context("when the contact belongs to a User", func() {
+		ginkgo.It("sets milo_user_id on create and on update with a property-only update", func() {
+			fetched := &notificationv1.Contact{}
+			key := types.NamespacedName{Name: contact.Name, Namespace: contact.Namespace}
+			gomega.Expect(k8sClient.Get(ctx, key, fetched)).To(gomega.Succeed())
+			fetched.Spec.SubjectRef = &notificationv1.SubjectReference{APIGroup: "iam.miloapis.com", Kind: "User", Name: "user-abc"}
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.Succeed())
+
+			_, err := controller.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(prov.UpdateContactPropertiesInputs).To(gomega.Equal([]emailprovider.UpdateContactPropertiesInput{{
+				ContactId:  "c-123",
+				Properties: map[string]string{emailprovider.MiloUserIDProperty: "user-abc"},
+			}}))
+			gomega.Expect(prov.EnsureContactPropertyInputs).To(gomega.HaveLen(1))
+
+			gomega.Expect(k8sClient.Get(ctx, key, fetched)).To(gomega.Succeed())
+			fetched.Spec.GivenName = "Jonathan"
+			fetched.Generation = 2
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.Succeed())
+			_, err = controller.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(prov.UpdateContactPropertiesInputs).To(gomega.HaveLen(2))
+			// The definition is checked once per process.
+			gomega.Expect(prov.EnsureContactPropertyInputs).To(gomega.HaveLen(1))
+		})
+
+		ginkgo.It("does not record the contact when the property can't be set, so the reconcile retries", func() {
+			fetched := &notificationv1.Contact{}
+			key := types.NamespacedName{Name: contact.Name, Namespace: contact.Namespace}
+			gomega.Expect(k8sClient.Get(ctx, key, fetched)).To(gomega.Succeed())
+			fetched.Spec.SubjectRef = &notificationv1.SubjectReference{APIGroup: "iam.miloapis.com", Kind: "User", Name: "user-abc"}
+			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.Succeed())
+			prov.UpdateContactPropertiesErr = errors.New("resend down")
+
+			_, err := controller.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+			gomega.Expect(err).To(gomega.HaveOccurred())
+			gomega.Expect(k8sClient.Get(ctx, key, fetched)).To(gomega.Succeed())
+			gomega.Expect(meta.FindStatusCondition(fetched.Status.Conditions, ResendContactReadyCondition)).To(gomega.BeNil())
 		})
 	})
 
