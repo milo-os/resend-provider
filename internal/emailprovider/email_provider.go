@@ -137,11 +137,70 @@ type CreateContactInput struct {
 	Email      string
 	GivenName  string
 	FamilyName string
+	// Unsubscribed, Topics and Properties are set only when a contact's
+	// choices are copied to a new address. Unsubscribed is sent only when
+	// true, so a create never subscribes anyone.
+	Unsubscribed bool
+	Topics       []TopicSubscription
+	Properties   map[string]string
 }
 
 // CreateContactOutput contains the output of the email provider
 type CreateContactOutput struct {
 	ContactId string
+	// Existing reports that a contact with the address already existed, so
+	// nothing was created and the input's Unsubscribed, Topics and
+	// Properties were not applied.
+	Existing bool
+}
+
+// TopicSubscription is a contact's choice for one topic.
+type TopicSubscription struct {
+	ID string
+	// Subscription is TopicOptIn or TopicOptOut.
+	Subscription string
+}
+
+// Topic subscription values.
+const (
+	TopicOptIn  = "opt_in"
+	TopicOptOut = "opt_out"
+)
+
+// GetContactInput identifies a provider contact by ID or email address.
+type GetContactInput struct {
+	ID string
+}
+
+// GetContactOutput describes a provider contact.
+type GetContactOutput struct {
+	ContactId    string
+	Email        string
+	Unsubscribed bool
+	Properties   map[string]string
+}
+
+// ListContactTopicsInput identifies the contact whose topics are listed.
+type ListContactTopicsInput struct {
+	ContactId string
+}
+
+// UpdateContactTopicsInput sets the given topics' subscriptions on a contact.
+// Topics it leaves out are unchanged.
+type UpdateContactTopicsInput struct {
+	ContactId string
+	Topics    []TopicSubscription
+}
+
+// UpdateContactInput changes a contact's name and properties, and can
+// unsubscribe it. It can't subscribe a contact: there is no way to send
+// unsubscribed=false through it.
+type UpdateContactInput struct {
+	ContactId   string
+	GivenName   string
+	FamilyName  string
+	Unsubscribe bool
+	Properties  map[string]string
 }
 
 // DeleteContactInput contains the input of the email provider
@@ -185,6 +244,16 @@ type EmailProvider interface {
 	EnsureContactProperty(ctx context.Context, input EnsureContactPropertyInput) error
 	// UpdateContactProperties sets only the given properties on a contact.
 	UpdateContactProperties(ctx context.Context, input UpdateContactPropertiesInput) error
+	// GetContact returns a contact. It returns a NotFound error when the
+	// provider has no such contact.
+	GetContact(ctx context.Context, input GetContactInput) (GetContactOutput, error)
+	// ListContactTopics returns every topic's subscription for a contact.
+	ListContactTopics(ctx context.Context, input ListContactTopicsInput) ([]TopicSubscription, error)
+	// UpdateContactTopics sets the given topics' subscriptions on a contact.
+	UpdateContactTopics(ctx context.Context, input UpdateContactTopicsInput) error
+	// UpdateContact changes a contact's name and properties, and can
+	// unsubscribe it, but never subscribe it.
+	UpdateContact(ctx context.Context, input UpdateContactInput) error
 	// GetTemplate returns a provider-hosted template. It returns a NotFound
 	// error when the provider has no template with that ID or alias.
 	GetTemplate(ctx context.Context, input GetTemplateInput) (GetTemplateOutput, error)

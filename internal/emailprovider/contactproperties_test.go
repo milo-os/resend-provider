@@ -126,9 +126,11 @@ func TestEnsureContactProperty_CreateFailureIsReturned(t *testing.T) {
 	}
 }
 
-// Opt-outs and topic choices belong to the person. No request this service
-// makes to Resend's contact endpoints may carry unsubscribed or topics, so
-// syncing a Contact can never subscribe anyone again.
+// Opt-outs and topic choices belong to the person. Syncing a Contact, by
+// creating its contact or setting its properties, never sends unsubscribed or
+// topics, so it can never subscribe anyone again. Only a move to a new
+// address sends them, copied from the old contact; contactupdate_test.go
+// covers that path.
 func TestContactRequestsNeverCarrySubscriptionFields(t *testing.T) {
 	var log requestLog
 	api := &fakeContactsAPI{}
@@ -139,9 +141,6 @@ func TestContactRequestsNeverCarrySubscriptionFields(t *testing.T) {
 	contact := userContact("user-1", "1234")
 	if _, err := svc.CreateContactIdempotent(ctx, contact); err != nil {
 		t.Fatalf("CreateContactIdempotent: %v", err)
-	}
-	if _, err := svc.UpdateContactIdempotent(ctx, contact, false); err != nil {
-		t.Fatalf("UpdateContactIdempotent: %v", err)
 	}
 	if err := svc.SetContactProperties(ctx, "contact-new", contact); err != nil {
 		t.Fatalf("SetContactProperties: %v", err)

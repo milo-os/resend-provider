@@ -112,9 +112,16 @@ var _ = ginkgo.Describe("ContactController", func() {
 			fetched.Spec.GivenName = "Jonathan"
 			fetched.Generation = 2
 			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.Succeed())
+			prov.GetContactOutput = emailprovider.GetContactOutput{ContactId: "c-123", Email: contact.Spec.Email}
 			_, err = controller.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			gomega.Expect(prov.UpdateContactPropertiesInputs).To(gomega.HaveLen(2))
+			// Same address: the name and property are updated in place.
+			gomega.Expect(prov.UpdateContactInputs).To(gomega.Equal([]emailprovider.UpdateContactInput{{
+				ContactId:  "c-123",
+				GivenName:  "Jonathan",
+				FamilyName: "Doe",
+				Properties: map[string]string{emailprovider.MiloUserIDProperty: "user-abc"},
+			}}))
 			// The definition is checked once per process.
 			gomega.Expect(prov.EnsureContactPropertyInputs).To(gomega.HaveLen(1))
 		})
@@ -135,7 +142,7 @@ var _ = ginkgo.Describe("ContactController", func() {
 	})
 
 	ginkgo.Context("when the contact is updated", func() {
-		ginkgo.It("sets the Updated condition", func() {
+		ginkgo.It("sets the Updated condition and updates a name change in place", func() {
 			// First reconcile to add Ready condition with observedGeneration 1
 			_, err := controller.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: contact.Name, Namespace: contact.Namespace}})
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -151,7 +158,8 @@ var _ = ginkgo.Describe("ContactController", func() {
 			fetched.Generation = 2
 			gomega.Expect(k8sClient.Update(ctx, fetched)).To(gomega.Succeed())
 
-			// Reconcile again
+			// Reconcile again. Resend still has the same address.
+			prov.GetContactOutput = emailprovider.GetContactOutput{ContactId: "c-123", Email: "john@example.com"}
 			_, err = controller.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: contact.Name, Namespace: contact.Namespace}})
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
@@ -160,9 +168,13 @@ var _ = ginkgo.Describe("ContactController", func() {
 			gomega.Expect(cond).NotTo(gomega.BeNil())
 			gomega.Expect(cond.ObservedGeneration).To(gomega.Equal(int64(2)))
 
-			// Provider should have been called to delete and recreate contact
-			gomega.Expect(prov.DeleteContactCallCount).To(gomega.Equal(1))
-			gomega.Expect(prov.CreateContactCallCount).To(gomega.Equal(2)) // initial plus recreate
+			// A name change keeps the contact, and so its opt-outs.
+			gomega.Expect(prov.DeleteContactCallCount).To(gomega.Equal(0))
+			gomega.Expect(prov.CreateContactCallCount).To(gomega.Equal(1))
+			gomega.Expect(prov.UpdateContactInputs).To(gomega.HaveLen(1))
+			gomega.Expect(prov.UpdateContactInputs[0].FamilyName).To(gomega.Equal("Smith"))
+			gomega.Expect(prov.UpdateContactInputs[0].Unsubscribe).To(gomega.BeFalse())
+			gomega.Expect(fetched.Status.ProviderID).To(gomega.Equal("c-123"))
 		})
 	})
 })
