@@ -8,10 +8,11 @@ require (
 	github.com/go-logr/logr v1.4.4
 	github.com/onsi/ginkgo/v2 v2.28.3
 	github.com/onsi/gomega v1.40.0
-	github.com/resend/resend-go/v3 v3.0.0
+	github.com/resend/resend-go/v3 v3.17.0
 	github.com/spf13/cobra v1.10.2
 	github.com/svix/svix-webhooks v1.74.1
 	go.miloapis.com/milo v0.42.1-0.20261214210013-c8eb2ef96dfa
+	golang.org/x/time v0.16.0
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4
@@ -91,7 +92,6 @@ require (
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/term v0.48.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
-	golang.org/x/time v0.16.0 // indirect
 	golang.org/x/tools v0.52.0 // indirect
 	gomodules.xyz/jsonpatch/v2 v2.5.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260817212433-ac3dfec99bb1 // indirect
