@@ -1,0 +1,189 @@
+package lifecycle
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+// StaleClaimAfter is how old a pending claim must be before it counts as
+// sent. A process that claimed and then crashed may or may not have sent;
+// a missed email is better than a duplicate, so after this the send is
+// assumed to have happened.
+const StaleClaimAfter = 5 * time.Minute
+
+// ClaimResult is the outcome of claiming a send.
+type ClaimResult int
+
+const (
+	// Claimed means this caller may send.
+	Claimed ClaimResult = iota
+	// AlreadySent means the send happened before.
+	AlreadySent
+	// InFlight means another caller claimed it within StaleClaimAfter and
+	// hasn't finished. The caller should retry later.
+	InFlight
+	// StaleClaim means a claim older than StaleClaimAfter never finished. It
+	// is now recorded as sent, and this send is skipped: possibly a miss.
+	StaleClaim
+)
+
+// Claim is a held claim on a send.
+type Claim struct {
+	key      string
+	revision uint64
+}
+
+// ledgerEntry is the value of a sent key.
+type ledgerEntry struct {
+	State string    `json:"state"`
+	At    time.Time `json:"at"`
+}
+
+const (
+	statePending = "pending"
+	stateSent    = "sent"
+)
+
+// Ledger records which lifecycle events were sent to whom, in NATS KV, so
+// RudderStack's retries and table rebuilds never send twice. Keys are
+// SHA-256 hashes, so no user ID or message ID is stored in clear.
+type Ledger struct {
+	// Sent holds one key per (person, event, dedup key). It has no TTL:
+	// once-only keys must last forever.
+	Sent jetstream.KeyValue
+	// Messages holds one key per RudderStack messageId seen, for 7 days.
+	Messages jetstream.KeyValue
+	// Now is the clock, for tests.
+	Now func() time.Time
+	// beforeSettle runs between reading a stale claim and settling it, for
+	// tests.
+	beforeSettle func()
+}
+
+func (l *Ledger) now() time.Time {
+	if l.Now != nil {
+		return l.Now()
+	}
+	return time.Now()
+}
+
+func hashKey(parts ...string) string {
+	h := sha256.New()
+	for _, part := range parts {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// SendKey identifies a send in the ledger.
+func SendKey(userID, event, dedupKey string) string {
+	return hashKey("sent", userID, event, dedupKey)
+}
+
+// MessageSeen reports whether a call with this messageId finished before.
+func (l *Ledger) MessageSeen(ctx context.Context, messageID string) (bool, error) {
+	if messageID == "" {
+		return false, nil
+	}
+	_, err := l.Messages.Get(ctx, hashKey("message", messageID))
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, jetstream.ErrKeyNotFound):
+		return false, nil
+	default:
+		return false, fmt.Errorf("reading the message ledger: %w", err)
+	}
+}
+
+// RecordMessage records that a call with this messageId finished.
+func (l *Ledger) RecordMessage(ctx context.Context, messageID string) error {
+	if messageID == "" {
+		return nil
+	}
+	_, err := l.Messages.Create(ctx, hashKey("message", messageID), []byte("1"))
+	if err != nil && !errors.Is(err, jetstream.ErrKeyExists) {
+		return fmt.Errorf("writing the message ledger: %w", err)
+	}
+	return nil
+}
+
+// Claim takes the send key as pending. Only one caller can hold it, because
+// the create is an atomic insert-if-absent.
+func (l *Ledger) Claim(ctx context.Context, key string) (Claim, ClaimResult, error) {
+	pending, err := json.Marshal(ledgerEntry{State: statePending, At: l.now().UTC()})
+	if err != nil {
+		return Claim{}, 0, err
+	}
+	// A key that changes between the failed create and the read is read
+	// again; after three tries the caller is told to retry.
+	for attempt := 0; attempt < 3; attempt++ {
+		revision, err := l.Sent.Create(ctx, key, pending)
+		if err == nil {
+			return Claim{key: key, revision: revision}, Claimed, nil
+		}
+		if !errors.Is(err, jetstream.ErrKeyExists) {
+			return Claim{}, 0, fmt.Errorf("claiming a send: %w", err)
+		}
+		entry, err := l.Sent.Get(ctx, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			return Claim{}, 0, fmt.Errorf("reading a claim: %w", err)
+		}
+		var existing ledgerEntry
+		if err := json.Unmarshal(entry.Value(), &existing); err != nil {
+			return Claim{}, 0, fmt.Errorf("decoding a claim: %w", err)
+		}
+		if existing.State == stateSent {
+			return Claim{}, AlreadySent, nil
+		}
+		if l.now().Sub(existing.At) < StaleClaimAfter {
+			return Claim{}, InFlight, nil
+		}
+		if l.beforeSettle != nil {
+			l.beforeSettle()
+		}
+		// Record the stale claim as sent, so it is counted once.
+		sent, _ := json.Marshal(ledgerEntry{State: stateSent, At: existing.At})
+		if _, err := l.Sent.Update(ctx, key, sent, entry.Revision()); err != nil {
+			if errors.Is(err, jetstream.ErrKeyExists) {
+				// The key changed since it was read: settled, released or
+				// claimed again. Read it once more on the next attempt.
+				continue
+			}
+			return Claim{}, 0, fmt.Errorf("settling a stale claim: %w", err)
+		}
+		return Claim{}, StaleClaim, nil
+	}
+	return Claim{}, InFlight, nil
+}
+
+// MarkSent records that the claimed send happened.
+func (l *Ledger) MarkSent(ctx context.Context, claim Claim) error {
+	sent, err := json.Marshal(ledgerEntry{State: stateSent, At: l.now().UTC()})
+	if err != nil {
+		return err
+	}
+	if _, err := l.Sent.Update(ctx, claim.key, sent, claim.revision); err != nil {
+		return fmt.Errorf("marking a send as sent: %w", err)
+	}
+	return nil
+}
+
+// Release gives up a claim whose send failed, so a retry can send.
+func (l *Ledger) Release(ctx context.Context, claim Claim) error {
+	if err := l.Sent.Delete(ctx, claim.key, jetstream.LastRevision(claim.revision)); err != nil {
+		return fmt.Errorf("releasing a claim: %w", err)
+	}
+	return nil
+}
