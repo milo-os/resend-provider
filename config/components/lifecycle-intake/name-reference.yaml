@@ -1,0 +1,9 @@
+# Keeps the HTTPRoute's backend pointed at the Service when a name prefix
+# renames it. Kustomize doesn't know Gateway API references on its own.
+nameReference:
+  - kind: Service
+    version: v1
+    fieldSpecs:
+      - kind: HTTPRoute
+        group: gateway.networking.k8s.io
+        path: spec/rules/backendRefs/name

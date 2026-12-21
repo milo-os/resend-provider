@@ -1,0 +1,90 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lifecycle-intake
+  labels:
+    app.kubernetes.io/name: lifecycle-intake
+    app.kubernetes.io/part-of: email-provider-resend
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  # One replica, so the request limit is the limit for the whole service.
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: lifecycle-intake
+      app.kubernetes.io/part-of: email-provider-resend
+  template:
+    metadata:
+      annotations:
+        kubectl.kubernetes.io/default-container: lifecycle-intake
+      labels:
+        app.kubernetes.io/name: lifecycle-intake
+        app.kubernetes.io/part-of: email-provider-resend
+    spec:
+      serviceAccountName: lifecycle-intake
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: lifecycle-intake
+          image: ghcr.io/milo-os/resend-provider:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - lifecycle-intake
+            - --listen-address=:8095
+            - --cert-dir=$(CERT_DIR)
+            - --metrics-bind-address=:8443
+            - --health-probe-bind-address=:8081
+          env:
+            # The environment mounts the serving certificate here. Without
+            # it the pod refuses to start; see docs/lifecycle-intake.md.
+            - name: CERT_DIR
+              value: /etc/lifecycle-intake/serving-certs
+            # This version sends nothing to Resend and refuses to start
+            # with DRY_RUN=false.
+            - name: DRY_RUN
+              value: "true"
+          envFrom:
+            # MUST contain LIFECYCLE_INTAKE_TOKEN and LIFECYCLE_LOG_HMAC_KEY,
+            # and LIFECYCLE_INTAKE_TOKEN_PREVIOUS while rotating. It holds
+            # no Resend key.
+            - secretRef:
+                name: lifecycle-intake
+          ports:
+            - containerPort: 8095
+              name: intake
+              protocol: TCP
+            - containerPort: 8443
+              name: metrics
+              protocol: TCP
+            - containerPort: 8081
+              name: health
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - "ALL"
+          resources:
+            limits:
+              cpu: 250m
+              memory: 128Mi
+            requests:
+              cpu: 10m
+              memory: 32Mi
+      terminationGracePeriodSeconds: 15

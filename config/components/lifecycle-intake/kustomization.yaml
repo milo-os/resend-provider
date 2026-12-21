@@ -1,0 +1,14 @@
+# The lifecycle intake: a public endpoint for RudderStack's Webhook
+# destination. It is a component, so no environment gets it, or its public
+# route, until the environment adds it, for example through the Flux
+# Kustomization's spec.components. See docs/lifecycle-intake.md for what an
+# environment must supply first.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - service-account.yaml
+  - deployment.yaml
+  - service.yaml
+  - http-route.yaml
+configurations:
+  - name-reference.yaml

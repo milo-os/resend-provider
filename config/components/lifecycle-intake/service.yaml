@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: lifecycle-intake
+  labels:
+    app.kubernetes.io/name: lifecycle-intake
+    app.kubernetes.io/part-of: email-provider-resend
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: lifecycle-intake
+    app.kubernetes.io/part-of: email-provider-resend
+  ports:
+    - name: intake
+      port: 8095
+      targetPort: intake
+      protocol: TCP
+    - name: metrics
+      port: 8443
+      targetPort: metrics
+      protocol: TCP
