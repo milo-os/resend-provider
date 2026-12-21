@@ -28,8 +28,15 @@ import (
 // searching for an untagged event's Email.
 const emailScanPageSize = 50
 
-// errEmailNotFound reports that no Email matches a webhook event.
-var errEmailNotFound = errors.New("email not found")
+var (
+	// errEmailNotFound reports that no Email matches a webhook event.
+	errEmailNotFound = errors.New("email not found")
+	// errEmailNotReady reports that the Email a webhook event is tagged with
+	// exists but has no provider ID yet, so the event can't be checked against
+	// it. Resend retries the event, by which time the controller has
+	// recorded the provider ID.
+	errEmailNotReady = errors.New("email has no providerID yet")
+)
 
 // NewResendEmailWebhookV1 returns the webhook that records Resend delivery
 // events on Emails.
@@ -47,17 +54,33 @@ func NewResendEmailWebhookV1(k8sClient client.Client, reader client.Reader, send
 		Handler: HandlerFunc(func(ctx context.Context, req Request) Response {
 			emailEvent := req.EmailEvent
 			log := logf.FromContext(ctx).WithName("resend-webhook")
+			if emailEvent == nil {
+				// A contact event sent to this endpoint. Acknowledge it so
+				// Resend doesn't retry it.
+				log.V(1).Info("Ignoring event that is not an email event")
+				return OkResponse()
+			}
 			log.Info("Received event", "event", emailEvent.Envelope.Type)
 
+			// Events with no matching Email, such as those for mail another
+			// sender or an automation sent through the same Resend account, are
+			// acknowledged with 200. Refusing them makes Resend retry them and
+			// then mark the webhook's deliveries failed.
 			if _, tagged := emailEvent.Base.EmailRef(); !tagged && !isFromSender(emailEvent.Base.From, senderAddress) {
-				log.Info("Ignoring untagged event from another sender", "event", emailEvent.Envelope.Type)
+				log.V(1).Info("Ignoring untagged event from another sender", "event", emailEvent.Envelope.Type)
 				return OkResponse()
 			}
 
 			email, err := findEmail(ctx, reader, emailEvent.Base)
 			if errors.Is(err, errEmailNotFound) {
-				log.Info("No email found with providerID", "providerID", emailEvent.Base.EmailID, "reason", err.Error())
-				return NotFoundResponse()
+				log.V(1).Info("Ignoring event that matches no Email", "event", emailEvent.Envelope.Type,
+					"providerID", emailEvent.Base.EmailID, "reason", err.Error())
+				return OkResponse()
+			}
+			if errors.Is(err, errEmailNotReady) {
+				log.Info("Refusing event for an Email with no providerID yet; Resend will retry it",
+					"event", emailEvent.Envelope.Type, "providerID", emailEvent.Base.EmailID, "reason", err.Error())
+				return ConflictResponse()
 			}
 			if err != nil {
 				log.Error(err, "Failed to find email by providerID", "providerID", emailEvent.Base.EmailID)
@@ -89,7 +112,7 @@ func NewResendEmailWebhookV1(k8sClient client.Client, reader client.Reader, send
 				Type:               notificationmiloapiscomv1alpha1.EmailDeliveredCondition,
 				Status:             emailCondition.Status,
 				Reason:             emailCondition.EmailDeliveredReason,
-				Message:            fmt.Sprintf("Updated Email status from webhook event: %s", emailEvent.Envelope.Type),
+				Message:            conditionMessage(emailEvent),
 				LastTransitionTime: metav1.Now(),
 			}
 			meta.SetStatusCondition(&email.Status.Conditions, condition)
@@ -141,6 +164,17 @@ func recordEvent(ctx context.Context, c client.Client, email *notificationmiloap
 	})
 }
 
+// conditionMessage describes the webhook event that set the Delivered
+// condition. It carries no address: Resend's suppression message can name the
+// recipient, so only the suppression list's type is included.
+func conditionMessage(event *resend.ParsedEvent) string {
+	msg := fmt.Sprintf("Updated Email status from webhook event: %s", event.Envelope.Type)
+	if event.Suppressed != nil && event.Suppressed.Type != "" {
+		msg += fmt.Sprintf(" (%s)", event.Suppressed.Type)
+	}
+	return msg
+}
+
 // findEmail returns the Email that a webhook event belongs to.
 //
 // Emails sent by this provider are tagged with their namespace and name, so
@@ -165,13 +199,12 @@ func findEmail(
 		}
 		// The controller records the provider ID only after Resend accepts the
 		// send, so the first events can arrive before it does. They are refused
-		// with 404 like any unmatched event: Resend retries them, and because
-		// delivery status only moves forward, the order the retries arrive in
-		// doesn't matter. Recording an event against an Email with no provider
-		// ID would trust the tags alone, which the provider ID check exists to
-		// avoid.
+		// so that Resend retries them, and because delivery status only moves
+		// forward, the order the retries arrive in doesn't matter. Recording an
+		// event against an Email with no provider ID would trust the tags alone,
+		// which the provider ID check exists to avoid.
 		if email.Status.ProviderID == "" {
-			return nil, fmt.Errorf("%w: tagged email %s has no providerID yet", errEmailNotFound, ref)
+			return nil, fmt.Errorf("%w: tagged email %s", errEmailNotReady, ref)
 		}
 		if email.Status.ProviderID != event.EmailID {
 			return nil, fmt.Errorf("%w: tagged email %s has providerID %q", errEmailNotFound, ref, email.Status.ProviderID)

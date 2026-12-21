@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,6 +43,7 @@ func TestResponseHelpers(t *testing.T) {
 		{"MethodNotAllowed", MethodNotAllowedResponse(), http.StatusMethodNotAllowed},
 		{"InternalServerError", InternalServerErrorResponse(), http.StatusInternalServerError},
 		{"NotFound", NotFoundResponse(), http.StatusNotFound},
+		{"Conflict", ConflictResponse(), http.StatusConflict},
 		{"Unauthorized", UnauthorizedResponse(), http.StatusUnauthorized},
 	}
 
@@ -131,5 +133,102 @@ func TestServeHTTP_Success(t *testing.T) {
 	}
 	if !handler.called {
 		t.Fatalf("handler was not called on success path")
+	}
+}
+
+// serve posts a signed payload to a Webhook whose handler is a testHandler,
+// logging through ctx.
+func serve(t *testing.T, ctx context.Context, payload []byte) (int, *testHandler) {
+	t.Helper()
+	handler := &testHandler{resp: OkResponse()}
+	wh := &Webhook{Handler: handler, svix: newTestSvix()}
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(payload)).WithContext(ctx)
+	req.Header = makeHeaders(wh.svix, payload)
+	rr := httptest.NewRecorder()
+	wh.ServeHTTP(rr, req)
+	return rr.Code, handler
+}
+
+// The payloads below follow the examples in Resend's webhook docs.
+const (
+	suppressedPayload = `{"type":"email.suppressed","created_at":"2026-11-17T19:32:22.980Z","data":{
+		"broadcast_id":"8b146471-e88e-4322-86af-016cd36fd216","created_at":"2026-11-17T19:32:22.980Z",
+		"email_id":"56761188-7520-42d8-8898-ff6fc54ce618","from":"Acme <onboarding@resend.dev>",
+		"to":["` + recipientAddress + `"],"subject":"Sending this example","template_id":"",
+		"suppressed":{"message":"Recipient is on the suppression list","type":"OnAccountSuppressionList"},
+		"tags":{"category":"confirm_email"}}}`
+	topicsPayload = `{"type":"contact.topics.updated","created_at":"2026-11-17T19:32:22.980Z","data":{
+		"email":"` + contactAddress + `",
+		"topics":[{"id":"b6d24b8e-af0b-4c3c-be0c-359bbd97381e","subscription":"opt_out"}]}}`
+	suppressionAddedPayload = `{"type":"suppression.added","created_at":"2026-11-17T19:32:22.980Z","data":{
+		"id":"e169aa45-1ecf-4183-9955-b1499d5701d3","email":"` + contactAddress + `",
+		"origin":"bounce","source_id":"4ef9a417-02e9-4d39-ad75-9611e0fcc33c",
+		"created_at":"2026-11-17T19:32:22.980Z"}}`
+)
+
+func TestServeHTTP_SuppressedReachesHandler(t *testing.T) {
+	code, handler := serve(t, context.Background(), []byte(suppressedPayload))
+	if code != http.StatusOK {
+		t.Fatalf("expected %d got %d", http.StatusOK, code)
+	}
+	if !handler.called {
+		t.Fatalf("handler was not called for email.suppressed")
+	}
+}
+
+// Event types Milo can't record, and event types this service doesn't know,
+// are acknowledged without reaching the handler, so Resend stops retrying
+// them. Their logs carry no address.
+func TestServeHTTP_UnhandledEventsAcknowledged(t *testing.T) {
+	for name, payload := range map[string]string{
+		"contact.topics.updated": topicsPayload,
+		"suppression.added":      suppressionAddedPayload,
+		"unknown":                `{"type":"domain.created","created_at":"2026-11-17T19:32:22.980Z","data":{}}`,
+		"inbox":                  `{"type":"inbox.email.received","data":{"from":"` + contactAddress + `"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out strings.Builder
+			code, handler := serve(t, capturingContext(&out), []byte(payload))
+			if code != http.StatusOK {
+				t.Fatalf("expected %d got %d", http.StatusOK, code)
+			}
+			if handler.called {
+				t.Fatalf("handler should not be called")
+			}
+			assertNotLogged(t, out.String(), contactAddress)
+		})
+	}
+}
+
+// A known event type whose payload doesn't parse is still refused.
+func TestServeHTTP_MalformedKnownEventRejected(t *testing.T) {
+	code, handler := serve(t, context.Background(),
+		[]byte(`{"type":"suppression.added","data":{"id":42}}`))
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected %d got %d", http.StatusBadRequest, code)
+	}
+	if handler.called {
+		t.Fatalf("handler should not be called")
+	}
+}
+
+// A badly signed request is refused whatever its type, so a forged event is
+// never acknowledged.
+func TestServeHTTP_BadSignatureRejectedForEveryType(t *testing.T) {
+	for _, payload := range []string{suppressedPayload, topicsPayload, suppressionAddedPayload,
+		`{"type":"domain.created","data":{}}`} {
+		handler := &testHandler{resp: OkResponse()}
+		wh := &Webhook{Handler: handler, svix: newTestSvix()}
+		other, _ := svix.NewWebhook("whsec_b3RoZXIta2V5") // a different key
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader([]byte(payload)))
+		req.Header = makeHeaders(other, []byte(payload))
+		rr := httptest.NewRecorder()
+		wh.ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("expected %d got %d", http.StatusUnauthorized, rr.Code)
+		}
+		if handler.called {
+			t.Fatalf("handler should not be called")
+		}
 	}
 }

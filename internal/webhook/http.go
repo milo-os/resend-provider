@@ -116,30 +116,65 @@ func (wh *Webhook) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Try to parse as email event first
-	emailEvent, emailErr := resend.ParseEmailEvent(body)
-	if emailErr == nil {
-		response := wh.Handler.Handle(r.Context(), Request{
-			EmailEvent: emailEvent,
-		})
-		wh.writeResponse(w, response)
+	eventType, err := resend.ParseEventType(body)
+	if err != nil {
+		log.Error(err, "Failed to parse event")
+		wh.writeResponse(w, BadRequestResponse())
 		return
 	}
 
-	// If email parsing fails, try to parse as contact event
-	contactEvent, contactErr := resend.ParseContactEvent(body)
-	if contactErr == nil {
-		response := wh.Handler.Handle(r.Context(), Request{
-			ContactEvent: contactEvent,
-		})
-		wh.writeResponse(w, response)
-		return
-	}
+	switch {
+	case resend.IsAllowedEvent(resend.EmailEventType(eventType)):
+		emailEvent, err := resend.ParseEmailEvent(body)
+		if err != nil {
+			log.Error(err, "Failed to parse email event", "event", eventType)
+			wh.writeResponse(w, BadRequestResponse())
+			return
+		}
+		wh.writeResponse(w, wh.Handler.Handle(r.Context(), Request{EmailEvent: emailEvent}))
 
-	// If both parsing attempts fail, return bad request
-	log.Error(emailErr, "Failed to parse email event")
-	log.Error(contactErr, "Failed to parse contact event")
-	wh.writeResponse(w, BadRequestResponse())
+	case resend.IsAllowedContactEvent(resend.ContactEventType(eventType)):
+		contactEvent, err := resend.ParseContactEvent(body)
+		if err != nil {
+			log.Error(err, "Failed to parse contact event", "event", eventType)
+			wh.writeResponse(w, BadRequestResponse())
+			return
+		}
+		wh.writeResponse(w, wh.Handler.Handle(r.Context(), Request{ContactEvent: contactEvent}))
+
+	case eventType == resend.ContactTopicsUpdated:
+		data, err := resend.ParseContactTopicsEvent(body)
+		if err != nil {
+			log.Error(err, "Failed to parse event", "event", eventType)
+			wh.writeResponse(w, BadRequestResponse())
+			return
+		}
+		// Milo's Contact has no field for topic subscriptions, and the event
+		// names the contact only by address, so it is acknowledged and logged.
+		log.V(1).Info("Acknowledged event with nowhere to record it", "event", eventType, "topics", data.Topics)
+		wh.writeResponse(w, OkResponse())
+
+	case eventType == resend.SuppressionAdded:
+		data, err := resend.ParseSuppressionEvent(body)
+		if err != nil {
+			log.Error(err, "Failed to parse event", "event", eventType)
+			wh.writeResponse(w, BadRequestResponse())
+			return
+		}
+		// Milo's Contact has no field for suppressions, and the event names the
+		// contact only by address, so it is acknowledged and logged. A
+		// suppression caused by an Email is recorded on that Email by its
+		// email.bounced or email.complained event.
+		log.V(1).Info("Acknowledged event with nowhere to record it", "event", eventType,
+			"suppressionID", data.ID, "origin", data.Origin, "sourceID", data.SourceID)
+		wh.writeResponse(w, OkResponse())
+
+	default:
+		// Resend sends every event type the webhook subscribes to. Refusing
+		// one makes Resend retry it and then mark the delivery failed.
+		log.V(1).Info("Ignoring unsupported event type", "event", eventType)
+		wh.writeResponse(w, OkResponse())
+	}
 }
 
 func (wh *Webhook) writeResponse(w http.ResponseWriter, response Response) {

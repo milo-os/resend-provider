@@ -60,6 +60,9 @@ const (
 	EventTypeClicked          EmailEventType = "email.clicked"
 	EventTypeEmailFailed      EmailEventType = "email.failed"
 	EventTypeScheduled        EmailEventType = "email.scheduled"
+	// EventTypeSuppressed reports that Resend didn't send the email because
+	// the recipient is on a suppression list.
+	EventTypeSuppressed EmailEventType = "email.suppressed"
 )
 
 // AllowedEvents lists every event type currently supported by this SDK.
@@ -74,6 +77,7 @@ var allowedEvents = []EmailEventType{
 	EventTypeClicked,
 	EventTypeEmailFailed,
 	EventTypeScheduled,
+	EventTypeSuppressed,
 }
 
 // successfulDeliveredEvents are events that indicate a successful delivery.
@@ -88,6 +92,7 @@ var successfulDeliveredEventsDeliveredEvents = []EmailEventType{
 var failedDeliveredEvents = []EmailEventType{
 	EventTypeBounced,
 	EventTypeEmailFailed,
+	EventTypeSuppressed,
 }
 
 // NormalDeliveredEvents are events that indicate a normal delivery.
@@ -189,6 +194,13 @@ type Failed struct {
 	Reason string `json:"reason"`
 }
 
+// Suppressed details for email.suppressed event.
+type Suppressed struct {
+	Message string `json:"message"`
+	// Type names the suppression list, such as OnAccountSuppressionList.
+	Type string `json:"type"`
+}
+
 // EventEnvelope is the top-level structure sent by Resend webhooks.
 type EventEnvelope struct {
 	Type      EmailEventType  `json:"type"`
@@ -202,7 +214,8 @@ type ParsedEvent struct {
 	Base     EmailBase
 
 	// Optional payloads depending on the event type.
-	Click  *Click
-	Bounce *Bounce
-	Failed *Failed
+	Click      *Click
+	Bounce     *Bounce
+	Failed     *Failed
+	Suppressed *Suppressed
 }

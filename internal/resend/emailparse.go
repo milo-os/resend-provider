@@ -58,6 +58,14 @@ func ParseEmailEvent(body []byte) (*ParsedEvent, error) {
 			return nil, fmt.Errorf("failed to unmarshal failed data: %w", err)
 		}
 		pe.Failed = &f.Failed
+	case EventTypeSuppressed:
+		var sp struct {
+			Suppressed Suppressed `json:"suppressed"`
+		}
+		if err := json.Unmarshal(env.RawData, &sp); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal suppressed data: %w", err)
+		}
+		pe.Suppressed = &sp.Suppressed
 	}
 
 	return pe, nil

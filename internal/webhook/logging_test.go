@@ -46,13 +46,21 @@ func TestEmailWebhookDoesNotLogAddresses(t *testing.T) {
 	email := newEmail("welcome", "provider-1")
 	wh, _, _ := newWebhook(t, email)
 
+	suppressed := deliveredEvent("provider-1", resend.EmailRefTags(email.Namespace, email.Name))
+	suppressed.Envelope.Type = resend.EventTypeSuppressed
+	suppressed.Suppressed = &resend.Suppressed{Type: "OnAccountSuppressionList", Message: recipientAddress + " is suppressed"}
+
 	events := []*resend.ParsedEvent{
 		// Tagged, from our sender: updates the Email.
 		deliveredEvent("provider-1", resend.EmailRefTags(email.Namespace, email.Name)),
 		// Untagged, from another sender: skipped.
 		deliveredEventFrom("News <"+foreignSender+">", "provider-2", nil),
-		// Untagged, from our sender, matching nothing: not found.
+		// Untagged, from our sender, matching nothing: skipped.
 		deliveredEvent("provider-3", nil),
+		// Tagged, naming an Email that doesn't exist: skipped.
+		deliveredEvent("provider-4", resend.EmailRefTags(email.Namespace, "deleted")),
+		// Tagged suppression of the Email: marks it failed.
+		suppressed,
 	}
 
 	var out strings.Builder
