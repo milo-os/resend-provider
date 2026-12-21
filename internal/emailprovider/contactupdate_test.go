@@ -98,7 +98,7 @@ func TestUpdateContact_AddressChangeKeepsChoices(t *testing.T) {
 	api.Add(optedOutContact())
 	svc := newStatefulService(t, api)
 
-	out, err := svc.UpdateContactIdempotent(context.Background(), movedContact(), true)
+	out, err := updateAndDelete(svc, context.Background(), movedContact(), true)
 	if err != nil {
 		t.Fatalf("UpdateContactIdempotent: %v", err)
 	}
@@ -119,7 +119,7 @@ func TestUpdateContact_AddressChangeKeepsSharedOldContact(t *testing.T) {
 	api.Add(optedOutContact())
 	svc := newStatefulService(t, api)
 
-	out, err := svc.UpdateContactIdempotent(context.Background(), movedContact(), false)
+	out, err := updateAndDelete(svc, context.Background(), movedContact(), false)
 	if err != nil {
 		t.Fatalf("UpdateContactIdempotent: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestUpdateContact_FailureAtEachStepIsSafeAndRetryable(t *testing.T) {
 			svc := newStatefulService(t, api)
 			ctx := context.Background()
 
-			if _, err := svc.UpdateContactIdempotent(ctx, movedContact(), true); err == nil {
+			if _, err := updateAndDelete(svc, ctx, movedContact(), true); err == nil {
 				t.Fatalf("want an error when %s fails", step)
 			}
 			if !everyContactUnsubscribed(api) {
@@ -154,7 +154,7 @@ func TestUpdateContact_FailureAtEachStepIsSafeAndRetryable(t *testing.T) {
 
 			// The reconcile retries with the Contact still pointing at the
 			// old contact.
-			out, err := svc.UpdateContactIdempotent(ctx, movedContact(), true)
+			out, err := updateAndDelete(svc, ctx, movedContact(), true)
 			if err != nil {
 				t.Fatalf("retry: %v", err)
 			}
@@ -178,12 +178,12 @@ func TestUpdateContact_RetryAfterOldDeletedKeepsChoices(t *testing.T) {
 	svc := newStatefulService(t, api)
 	ctx := context.Background()
 
-	first, err := svc.UpdateContactIdempotent(ctx, movedContact(), true)
+	first, err := updateAndDelete(svc, ctx, movedContact(), true)
 	if err != nil {
 		t.Fatalf("UpdateContactIdempotent: %v", err)
 	}
 	// The status write is lost, so the Contact still names the old contact.
-	second, err := svc.UpdateContactIdempotent(ctx, movedContact(), true)
+	second, err := updateAndDelete(svc, ctx, movedContact(), true)
 	if err != nil {
 		t.Fatalf("retry: %v", err)
 	}
@@ -202,7 +202,7 @@ func TestUpdateContact_ExistingContactForNewAddressGetsOptOuts(t *testing.T) {
 		Topics: map[string]string{topicNews: TopicOptIn, topicTips: TopicOptIn}})
 	svc := newStatefulService(t, api)
 
-	out, err := svc.UpdateContactIdempotent(context.Background(), movedContact(), true)
+	out, err := updateAndDelete(svc, context.Background(), movedContact(), true)
 	if err != nil {
 		t.Fatalf("UpdateContactIdempotent: %v", err)
 	}
@@ -222,7 +222,7 @@ func TestUpdateContact_ExistingContactKeepsItsOwnOptOuts(t *testing.T) {
 		Topics: map[string]string{topicNews: TopicOptOut, topicTips: TopicOptIn}})
 	svc := newStatefulService(t, api)
 
-	if _, err := svc.UpdateContactIdempotent(context.Background(), movedContact(), true); err != nil {
+	if _, err := updateAndDelete(svc, context.Background(), movedContact(), true); err != nil {
 		t.Fatalf("UpdateContactIdempotent: %v", err)
 	}
 	c := api.Contacts[existingContactID]
@@ -252,13 +252,13 @@ func TestUpdateContact_ExistingContactWriteFailureKeepsOldContact(t *testing.T) 
 			svc := newStatefulService(t, api)
 			ctx := context.Background()
 
-			if _, err := svc.UpdateContactIdempotent(ctx, movedContact(), true); err == nil {
+			if _, err := updateAndDelete(svc, ctx, movedContact(), true); err == nil {
 				t.Fatalf("want an error when %s fails", tc.step)
 			}
 			if _, ok := api.Contacts[oldContactID]; !ok {
 				t.Fatalf("old contact was deleted although %s failed", tc.step)
 			}
-			out, err := svc.UpdateContactIdempotent(ctx, movedContact(), true)
+			out, err := updateAndDelete(svc, ctx, movedContact(), true)
 			if err != nil {
 				t.Fatalf("retry: %v", err)
 			}
@@ -277,7 +277,7 @@ func TestUpdateContact_SameAddressUpdatesInPlace(t *testing.T) {
 	contact := movedContact()
 	contact.Spec.Email = strings.ToUpper(oldAddress)
 	contact.Spec.GivenName = "Renamed"
-	out, err := svc.UpdateContactIdempotent(context.Background(), contact, true)
+	out, err := updateAndDelete(svc, context.Background(), contact, true)
 	if err != nil {
 		t.Fatalf("UpdateContactIdempotent: %v", err)
 	}
@@ -301,11 +301,29 @@ func TestUpdateContact_UnreadableOldContactChangesNothing(t *testing.T) {
 	api.Fail["GET get"] = 1
 	svc := newStatefulService(t, api)
 
-	_, err := svc.UpdateContactIdempotent(context.Background(), movedContact(), true)
+	_, err := updateAndDelete(svc, context.Background(), movedContact(), true)
 	if err == nil || apierrors.IsNotFound(err) {
 		t.Fatalf("want a non-NotFound error, got %v", err)
 	}
 	if len(api.Contacts) != 1 {
 		t.Fatalf("contacts changed after a failed read: %+v", api.Contacts)
 	}
+}
+
+// updateAndDelete does what the Contact controller does, without the status
+// write in between: it updates the contact and, when the address moved and
+// deleteOld is true, deletes the contact the choices came from.
+func updateAndDelete(
+	svc *Service, ctx context.Context, contact notificationmiloapiscomv1alpha1.Contact, deleteOld bool,
+) (CreateContactOutput, error) {
+	update, err := svc.UpdateContact(ctx, contact, "")
+	if err != nil {
+		return CreateContactOutput{}, err
+	}
+	if deleteOld && update.MovedFrom != "" {
+		if err := svc.DeleteContactByID(ctx, update.MovedFrom); err != nil {
+			return CreateContactOutput{}, err
+		}
+	}
+	return CreateContactOutput{ContactId: update.ContactID}, nil
 }

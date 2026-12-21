@@ -103,6 +103,26 @@ func (f *contactFinalizer) Finalize(ctx context.Context, obj client.Object) (fin
 		}
 	}
 
+	// A move still pending left a second Resend contact for this person;
+	// delete it too.
+	pending, err := pendingMove(contact)
+	if err != nil {
+		log.Error(err, "Failed to read the pending contact move")
+		return finalizer.Result{}, err
+	}
+	if pending != "" {
+		pendingInUse, err := resendContactIDInUseByOthers(ctx, f.Client, contact, pending)
+		if err != nil {
+			return finalizer.Result{}, err
+		}
+		if !pendingInUse {
+			if err := f.EmailProvider.DeleteContactByID(ctx, pending); err != nil {
+				log.Error(err, "Failed to delete the contact a move left")
+				return finalizer.Result{}, err
+			}
+		}
+	}
+
 	// Get associated ContactGroupMemberships to contact name
 	contactGroupMemberships := &notificationmiloapiscomv1alpha1.ContactGroupMembershipList{}
 	err = f.Client.List(ctx, contactGroupMemberships, client.MatchingFields{contactNamespacedIndexKey: buildContactNamespacedIndexKey(contact.Name, contact.Namespace)})
@@ -244,19 +264,12 @@ func (r *ContactController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	case updatedCond != nil && updatedCond.ObservedGeneration != contact.GetGeneration():
 		log.Info("Contact updated")
 
-		// Update Contact on email provider. The old Resend contact is kept if
-		// another Contact still uses it (see resendContactInUseByOthers).
-		oldInUse, err := resendContactInUseByOthers(ctx, r.Client, contact)
-		if err != nil {
-			log.Error(err, "Failed to check whether the email provider contact is shared")
-			return ctrl.Result{}, err
-		}
-		emailProviderContact, err := r.EmailProvider.UpdateContactIdempotent(ctx, *contact, !oldInUse)
+		providerID, err := r.moveContact(ctx, contact, original)
 		if err != nil {
 			log.Error(err, "Failed to update Contact on email provider")
 			return ctrl.Result{}, fmt.Errorf("failed to update Contact on email provider: %w", err)
 		}
-		contact.Status.ProviderID = emailProviderContact.ContactId
+		contact.Status.ProviderID = providerID
 
 		// Update condition
 		meta.SetStatusCondition(&contact.Status.Conditions, metav1.Condition{
@@ -299,7 +312,11 @@ func (r *ContactController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	// Update contact status if it changed
 	if !equality.Semantic.DeepEqual(oldStatus, &contact.Status) {
-		if err := r.Client.Status().Patch(ctx, contact, client.MergeFrom(original), client.FieldOwner("contact-controller")); err != nil {
+		// The lock keeps this write from replacing conditions another writer
+		// set since the read, such as a pending contact move.
+		if err := r.Client.Status().Patch(ctx, contact,
+			client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}),
+			client.FieldOwner("contact-controller")); err != nil {
 			if errors.IsConflict(err) {
 				log.Info("Conflict patching contact status; requeuing")
 				return ctrl.Result{Requeue: true}, nil

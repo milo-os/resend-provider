@@ -54,11 +54,19 @@ func contactProviderIDIndex(rawObj client.Object) []string {
 // several are deleted together, each may delete the shared Resend contact, and
 // the ones that run after the first get a NotFound, which they tolerate.
 func resendContactInUseByOthers(ctx context.Context, c client.Reader, contact *notificationmiloapiscomv1alpha1.Contact) (bool, error) {
-	if contact.Status.ProviderID == "" {
+	return resendContactIDInUseByOthers(ctx, c, contact, contact.Status.ProviderID)
+}
+
+// resendContactIDInUseByOthers is resendContactInUseByOthers for any Resend
+// contact ID, such as one a move left for deletion.
+func resendContactIDInUseByOthers(
+	ctx context.Context, c client.Reader, contact *notificationmiloapiscomv1alpha1.Contact, providerID string,
+) (bool, error) {
+	if providerID == "" {
 		return false, nil
 	}
 	contacts := &notificationmiloapiscomv1alpha1.ContactList{}
-	if err := c.List(ctx, contacts, client.MatchingFields{contactProviderIDIndexKey: contact.Status.ProviderID}); err != nil {
+	if err := c.List(ctx, contacts, client.MatchingFields{contactProviderIDIndexKey: providerID}); err != nil {
 		return false, fmt.Errorf("failed to list contacts by provider ID: %w", err)
 	}
 	for _, other := range contacts.Items {
