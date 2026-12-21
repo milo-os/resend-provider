@@ -26,11 +26,14 @@ const (
 	OutcomeRejected   Outcome = "rejected"
 	OutcomeInvalid    Outcome = "invalid"
 	// The rest ask RudderStack to retry.
-	OutcomeNoContact         Outcome = "no_contact"
-	OutcomeInFlight          Outcome = "in_flight"
-	OutcomeRateLimited       Outcome = "rate_limited"
-	OutcomeResendError       Outcome = "resend_error"
-	OutcomeNotSent           Outcome = "not_sent"
+	OutcomeNoContact   Outcome = "no_contact"
+	OutcomeInFlight    Outcome = "in_flight"
+	OutcomeRateLimited Outcome = "rate_limited"
+	OutcomeResendError Outcome = "resend_error"
+	OutcomeNotSent     Outcome = "not_sent"
+	// OutcomeDeferred is a call left unprocessed because its body ran out of
+	// time.
+	OutcomeDeferred          Outcome = "deferred"
 	OutcomeLedgerUnavailable Outcome = "ledger_unavailable"
 	OutcomeLookupError       Outcome = "lookup_error"
 )
@@ -39,7 +42,7 @@ const (
 // 429 and drops other 4xx.
 func (o Outcome) HTTPStatus() int {
 	switch o {
-	case OutcomeRateLimited:
+	case OutcomeRateLimited, OutcomeDeferred:
 		return http.StatusTooManyRequests
 	case OutcomeNoContact, OutcomeInFlight, OutcomeResendError, OutcomeLedgerUnavailable, OutcomeLookupError,
 		OutcomeNotSent:
@@ -165,6 +168,17 @@ func (p *Processor) Process(ctx context.Context, log logr.Logger, call Call) Out
 		p.Metrics.Misses.WithLabelValues(string(outcome)).Inc()
 	}
 	return outcome
+}
+
+// Defer counts a call the handler had no time left for. RudderStack retries
+// it with its body.
+func (p *Processor) Defer(call Call) Outcome {
+	event := "unknown"
+	if plan, err := PlanCall(call); err == nil {
+		event = plan.Event
+	}
+	p.Metrics.Outcomes.WithLabelValues(event, string(OutcomeDeferred)).Inc()
+	return OutcomeDeferred
 }
 
 func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, plan Plan, planErr error) Outcome {

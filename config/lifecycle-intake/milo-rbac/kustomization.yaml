@@ -1,0 +1,7 @@
+# The lifecycle intake's role in Milo's control plane: it reads Contacts to
+# find a person's Resend contact, and nothing else. The environment binds it
+# to the intake's client certificate identity. Not part of config/default.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - cluster-role.yaml

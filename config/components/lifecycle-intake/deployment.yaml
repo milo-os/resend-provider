@@ -37,19 +37,38 @@ spec:
             - --cert-dir=$(CERT_DIR)
             - --metrics-bind-address=:8443
             - --health-probe-bind-address=:8081
+            - --nats-url=$(NATS_URL)
+            - --nats-tls-cert=$(NATS_TLS_CERT)
+            - --nats-tls-key=$(NATS_TLS_KEY)
+            - --nats-tls-ca=$(NATS_TLS_CA)
+            - --resend-requests-per-second=$(RESEND_REQUESTS_PER_SECOND)
           env:
             # The environment mounts the serving certificate here. Without
             # it the pod refuses to start; see docs/lifecycle-intake.md.
             - name: CERT_DIR
               value: /etc/lifecycle-intake/serving-certs
-            # This version sends nothing to Resend and refuses to start
-            # with DRY_RUN=false.
+            # Dry run logs what would be sent and needs neither NATS, Milo
+            # nor a Resend key. Set it to "false" only once the environment
+            # supplies all three; see docs/lifecycle-intake.md.
             - name: DRY_RUN
               value: "true"
+            # The ledger. Empty is fine in dry run.
+            - name: NATS_URL
+              value: ""
+            - name: NATS_TLS_CERT
+              value: ""
+            - name: NATS_TLS_KEY
+              value: ""
+            - name: NATS_TLS_CA
+              value: ""
+            # The intake's share of Resend's 10 requests per second team
+            # limit, which transactional email shares.
+            - name: RESEND_REQUESTS_PER_SECOND
+              value: "2"
           envFrom:
             # MUST contain LIFECYCLE_INTAKE_TOKEN and LIFECYCLE_LOG_HMAC_KEY,
-            # and LIFECYCLE_INTAKE_TOKEN_PREVIOUS while rotating. It holds
-            # no Resend key.
+            # LIFECYCLE_INTAKE_TOKEN_PREVIOUS while rotating, and
+            # RESEND_API_KEY once DRY_RUN is false.
             - secretRef:
                 name: lifecycle-intake
           ports:
@@ -87,4 +106,5 @@ spec:
             requests:
               cpu: 10m
               memory: 32Mi
-      terminationGracePeriodSeconds: 15
+      # Shutdown waits up to 50 seconds for calls under way.
+      terminationGracePeriodSeconds: 60

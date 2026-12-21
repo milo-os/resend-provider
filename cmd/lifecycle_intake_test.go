@@ -38,10 +38,13 @@ func TestLifecycleIntakeRefusesToStart(t *testing.T) {
 		dryRun bool
 		want   string
 	}{
-		"no token":    {map[string]string{envLogHMACKey: testLogKey}, true, "no bearer token"},
-		"short token": {map[string]string{envIntakeToken: "abc", envLogHMACKey: testLogKey}, true, "shorter than"},
-		"no log key":  {map[string]string{envIntakeToken: testIntakeToken}, true, "no log HMAC key"},
-		"dry run off": {good, false, "only dry run is supported"},
+		"no token": {map[string]string{envLogHMACKey: testLogKey}, true, "no bearer token"},
+		"short token": {map[string]string{envIntakeToken: "abc", envLogHMACKey: testLogKey},
+			true, "shorter than"},
+		"no log key":                {map[string]string{envIntakeToken: testIntakeToken}, true, "no log HMAC key"},
+		"live without a Resend key": {good, false, "RESEND_API_KEY must be set"},
+		"live without NATS": {map[string]string{envIntakeToken: testIntakeToken, envLogHMACKey: testLogKey,
+			envResendAPIKey: "re_test_not_a_real_key"}, false, "--nats-url must be set"},
 		"log key reuses token": {map[string]string{envIntakeToken: testIntakeToken, envLogHMACKey: testIntakeToken},
 			true, "must differ from the bearer tokens"},
 	} {
@@ -145,4 +148,17 @@ func TestServerErrorLogIsRedactedAndLimited(t *testing.T) {
 
 func newLoggerTo(w io.Writer) logr.Logger {
 	return newLogger(zap.WriteTo(w))
+}
+
+// The intake's share of Resend's limit may not exceed half the team's.
+func TestLifecycleIntakeCapsResendShare(t *testing.T) {
+	cfg := testIntakeConfig()
+	cfg.dryRun = false
+	cfg.live = liveConfig{natsURL: "nats://127.0.0.1:1", resendPerSecond: 6}
+	err := runLifecycleIntake(context.Background(), cfg, env(map[string]string{
+		envIntakeToken: testIntakeToken, envLogHMACKey: testLogKey, envResendAPIKey: "re_test_not_a_real_key",
+	}), nil)
+	if err == nil || !strings.Contains(err.Error(), "at most 5") {
+		t.Fatalf("got %v", err)
+	}
 }

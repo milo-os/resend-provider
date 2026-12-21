@@ -1,0 +1,31 @@
+# One key per (person, event, dedup key) sent. No TTL: once-only keys must
+# last forever. About 600 people times under 15 keys, so 64 MiB leaves
+# ample room; when full, claims fail and the intake answers 503 and sends
+# nothing.
+apiVersion: jetstream.nats.io/v1beta2
+kind: KeyValue
+metadata:
+  name: lifecycle-sent
+spec:
+  bucket: lifecycle-sent
+  # Deleting the resource must not delete the bucket, or every once-only
+  # event could be sent again.
+  preventDelete: true
+  history: 1
+  maxBytes: 67108864
+  storage: file
+  replicas: 3
+---
+# One key per RudderStack messageId handled, for a week, which outlasts
+# RudderStack's retries.
+apiVersion: jetstream.nats.io/v1beta2
+kind: KeyValue
+metadata:
+  name: lifecycle-messages
+spec:
+  bucket: lifecycle-messages
+  ttl: 168h
+  history: 1
+  maxBytes: 67108864
+  storage: file
+  replicas: 3

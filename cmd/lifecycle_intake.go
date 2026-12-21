@@ -53,16 +53,17 @@ type intakeConfig struct {
 	maxConnections int
 	insecureHTTP   bool
 	dryRun         bool
+	live           liveConfig
 }
 
 // createLifecycleIntakeCommand returns the command that serves RudderStack's
-// Webhook destination. This version classifies and counts calls and sends
-// nothing to Resend, so it needs no Resend API key.
+// Webhook destination. In dry run it classifies and counts calls and needs
+// neither NATS, Milo nor a Resend key; otherwise it sends.
 func createLifecycleIntakeCommand() *cobra.Command {
 	cfg := intakeConfig{}
 	cmd := &cobra.Command{
 		Use:   "lifecycle-intake",
-		Short: "Receives lifecycle calls from RudderStack (dry run; sends nothing)",
+		Short: "Receives lifecycle calls from RudderStack and sends Resend events",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if v, ok := os.LookupEnv(envDryRun); ok && !cmd.Flags().Changed("dry-run") {
 				parsed, err := strconv.ParseBool(v)
@@ -92,6 +93,20 @@ func createLifecycleIntakeCommand() *cobra.Command {
 		"Authenticated requests per second accepted before answering 429.")
 	f.IntVar(&cfg.rateBurst, "burst", lifecycle.DefaultRateBurst, "Burst size of the request limit.")
 	f.BoolVar(&cfg.dryRun, "dry-run", true, "Log what would be sent. Overridden by DRY_RUN unless set explicitly.")
+	f.StringVar(&cfg.live.natsURL, "nats-url", "", "NATS server for the sent ledger. Required unless dry run.")
+	f.StringVar(&cfg.live.natsTLSCert, "nats-tls-cert", "", "Client certificate for NATS.")
+	f.StringVar(&cfg.live.natsTLSKey, "nats-tls-key", "", "Client key for NATS.")
+	f.StringVar(&cfg.live.natsTLSCA, "nats-tls-ca", "", "CA bundle for the NATS server.")
+	f.StringVar(&cfg.live.sentBucket, "nats-sent-bucket", "lifecycle-sent", "KV bucket recording sent events.")
+	f.StringVar(&cfg.live.messagesBucket, "nats-messages-bucket", "lifecycle-messages",
+		"KV bucket recording RudderStack message IDs.")
+	f.Float64Var(&cfg.live.resendPerSecond, "resend-requests-per-second", 2,
+		"The intake's share of Resend's 10 requests per second team limit, which transactional email shares.")
+	f.DurationVar(&cfg.live.resendMaxWait, "resend-max-wait", 5*time.Second,
+		"Longest a call waits for its share of the Resend limit before answering 429.")
+	f.BoolVar(&cfg.live.retryAmbiguous, "retry-ambiguous-sends", false,
+		"Retry sends whose outcome is unknown, such as a Resend 5xx or timeout, relying on Resend's "+
+			"Idempotency-Key. Off counts them as sent. Turn on only once staging shows Resend honours the key.")
 	return cmd
 }
 
@@ -106,9 +121,6 @@ func runLifecycleIntake(
 	log := base.WithName("lifecycle-intake")
 	ctx = logf.IntoContext(ctx, log)
 
-	if !cfg.dryRun {
-		return errors.New("only dry run is supported: this version sends nothing to Resend, so DRY_RUN must stay true")
-	}
 	if cfg.maxBodyBytes <= 0 || cfg.ratePerSecond <= 0 || cfg.rateBurst <= 0 || cfg.maxConnections <= 0 {
 		return errors.New("--max-body-bytes, --requests-per-second, --burst and --max-connections must be positive")
 	}
@@ -130,7 +142,27 @@ func runLifecycleIntake(
 
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	sendMetrics := lifecycle.NewSendMetrics(registry)
+	processor := &lifecycle.Processor{DryRun: true, Metrics: sendMetrics, LogIDs: logIDs}
+	isReady := func() bool { return true }
+	// A dependency that fails for good after startup stops the process, so
+	// it is restarted.
+	ctx, stopRun := context.WithCancelCause(ctx)
+	defer stopRun(nil)
+	if !cfg.dryRun {
+		live, liveReady, cleanup, err := setupLive(ctx, cfg.live, getenv, log, registry, logIDs, sendMetrics,
+			func(err error) {
+				log.Error(err, "Stopping")
+				stopRun(err)
+			})
+		if err != nil {
+			return fmt.Errorf("refusing to start: %w", err)
+		}
+		defer cleanup()
+		processor, isReady = live, liveReady
+	}
 	handler := lifecycle.NewHandler(lifecycle.Options{
+		Processor:    processor,
 		Auth:         auth,
 		LogIDs:       logIDs,
 		Metrics:      lifecycle.NewMetrics(registry),
@@ -139,7 +171,9 @@ func runLifecycleIntake(
 		DryRun:       cfg.dryRun,
 	})
 
-	baseContext := func(net.Listener) context.Context { return ctx }
+	// Requests don't end when shutdown starts: Shutdown drains them, and a
+	// send cut short could be counted as sent without having happened.
+	baseContext := func(net.Listener) context.Context { return context.WithoutCancel(ctx) }
 	// net/http's own errors, such as failed TLS handshakes and recovered
 	// panics, go through the redacting logger at a bounded rate rather than
 	// straight to stderr.
@@ -149,10 +183,12 @@ func runLifecycleIntake(
 		BaseContext:       baseContext,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    16 << 10,
-		ErrorLog:          errorLog,
+		// A body starts no new call after lifecycle.BodyBudget, but one call
+		// already under way can take a Resend timeout more.
+		WriteTimeout:   50 * time.Second,
+		IdleTimeout:    60 * time.Second,
+		MaxHeaderBytes: 16 << 10,
+		ErrorLog:       errorLog,
 	}
 
 	listener, err := net.Listen("tcp", cfg.listenAddress)
@@ -178,7 +214,13 @@ func runLifecycleIntake(
 	health := http.NewServeMux()
 	ok := func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) }
 	health.HandleFunc("/healthz", ok)
-	health.HandleFunc("/readyz", ok)
+	health.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if !isReady() {
+			http.Error(w, "not connected", http.StatusServiceUnavailable)
+			return
+		}
+		ok(w, r)
+	})
 	servers := []*http.Server{{
 		Addr: cfg.probeAddress, Handler: health, ReadHeaderTimeout: 5 * time.Second, ErrorLog: errorLog,
 	}}
@@ -203,7 +245,7 @@ func runLifecycleIntake(
 	}
 	group.Go(func() error {
 		<-groupCtx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 		defer cancel()
 		errs := make([]error, 0, len(servers)+1)
 		for _, srv := range append(servers, intake) {
@@ -211,7 +253,13 @@ func runLifecycleIntake(
 		}
 		return errors.Join(errs...)
 	})
-	return group.Wait()
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	return nil
 }
 
 // serverErrorWriter turns net/http's error log lines into log entries through
