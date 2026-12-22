@@ -7,7 +7,7 @@ what it would send and needs neither NATS, Milo nor a Resend key.
 
 | Answer | When |
 |---|---|
-| 200 | Calls handled: sent, already sent, or with no Resend output |
+| 200 | Calls handled: sent, already sent, with no Resend output, or given up and counted as missed |
 | 400 | Body isn't JSON, or a call has no `type` |
 | 401 | No accepted bearer token |
 | 404 / 405 | Another path, or a method other than POST |
@@ -41,7 +41,9 @@ log lines across the change.
 | `resend_provider_lifecycle_calls_total` | `type`, `result` (`mapped`, `ignored`, `anonymous`) |
 | `resend_provider_lifecycle_events_total` | `event`, `dry_run` |
 | `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` |
-| `resend_provider_lifecycle_misses_total` | `reason` (`stale_claim`, `ambiguous`, `rejected`, `invalid`, `release_failed`) |
+| `resend_provider_lifecycle_misses_total` | `reason` (`stale_claim`, `ambiguous`, `rejected`, `invalid`, `release_failed`, `gave_up`) |
+| `resend_provider_lifecycle_gave_up_total` | `outcome` that kept failing |
+| `resend_provider_lifecycle_retries_untracked_total` | |
 | `resend_provider_lifecycle_mark_sent_failures_total` | |
 | `resend_provider_lifecycle_catalog_drift_total` | |
 
@@ -54,7 +56,11 @@ Each mapped call becomes at most one Resend event:
 | `Signed Up` | `user.signed_up` | | person |
 | `datumctl Used`, `MCP Used` | `agent.connected` | `via` | person |
 | `Domain Added`, `Proxy Added`, `Workload Deployed`, `Tunnel Added` | `resource.created` | `kind` | person and kind |
-| `Contributor Added` | `org.member_added` | `org_id` | message |
+
+`Contributor Added` is not sent: rudderstack-provider's rule for it sets no
+`userId`, so the call names the account that added the member, and a
+welcome would reach the wrong person. It can be mapped once that rule sets
+`userId` to the member, `object.spec.userRef.name`.
 
 The person is found through their Milo Contact: the Contact whose subject is
 the User named by `userId`, and its Resend contact ID. At startup the intake
@@ -74,11 +80,33 @@ it as sent and as a miss:
 Answers that show nothing was sent are retried: Resend's 429, 409
 `concurrent_idempotent_requests`, 401, 403, 408 and 425, and requests that
 never reached Resend. Other 4xx answers are dropped and counted as rejected.
-Alert on any increase in the misses, and on a sustained rate of retry
-outcomes, which mean RudderStack may give up on those calls. For users
-without a Contact, an alert such as
-`sum(increase(resend_provider_lifecycle_send_outcomes_total{outcome="no_contact"}[6h])) > 0`
-lasting longer than RudderStack's retry window means calls were dropped.
+Alert on any increase in the misses, for example
+`increase(resend_provider_lifecycle_misses_total{reason="gave_up"}[1h]) > 0`,
+and on the intake being unavailable.
+
+RudderStack's router drops a job answered with a 5xx once 180 minutes have
+passed since its first attempt and it has had 3 attempts; it retries a 429
+until the job's retention runs out (rudder-server `retryLimitReached`). So a
+call that keeps getting a 5xx answer is given up `--give-up-after` (default
+2 hours, at most 169 minutes, leaving room for RudderStack's 5 minute
+backoff) after the intake's first retry answer for it: the intake answers
+200, counts `misses{reason="gave_up"}` and `gave_up_total` by the failing
+outcome, and records the message so later copies are skipped. Each lost
+event is counted once, however many calls for it are given up; the later
+ones are `gave_up_again`. A 429 is never given up, but starts the clock.
+
+The clock starts at the intake's first retry answer, so a call RudderStack
+received long ago, such as after a backlog, still gets its attempts. A claim
+in flight is never given up; if it is never sent, it is counted once, as a
+stale claim. With the ledger down, a call is aged from its `receivedAt`
+instead, and a later copy could be counted again; a call with neither is
+retried as before and counted in `retries_untracked_total`. Attempts that
+don't reach the processor don't start the clock: those made while the
+intake is down, answered by the request limiter's 429, or deferred by the
+body budget. RudderStack keeps retrying the 429s, but a long outage can let
+it drop a call before the intake gives up on it; the availability alert
+covers that. Reverse ETL jobs default to a 1 minute
+retry window in rudder-server, which the slice that adds them must handle.
 
 Calls run on a context detached from the request, so a client hanging up
 or the pod stopping doesn't cut a send short; shutdown waits up to 50
@@ -94,10 +122,9 @@ can show it does, and only then should `--retry-ambiguous-sends` be turned on.
 
 A user without a Contact gets 503 so RudderStack retries. Milo creates a
 Contact only once a User is approved, and `Signed Up` arrives at sign-up, so
-until parking lands RudderStack retries those calls for its retry window and
-then drops them. A user who stays unapproved causes a 503 on every retry, and
-the event is lost when RudderStack gives up; the 503s and the
-`no_contact` outcome show it.
+until parking lands a user approved more than 2 hours after signing up
+loses that event: it is given up and counted as
+`gave_up_total{outcome="no_contact"}`.
 
 Resend's automation docs say a globally unsubscribed contact never receives
 automation emails, and a step whose topic the contact opted out of is
@@ -203,7 +230,10 @@ buckets exist, the Contact cache has synced and the event definitions exist.
    in the NATS namespace, as `rudderstack-provider-nats-config` does. It
    creates `lifecycle-sent` (no TTL, file storage, `preventDelete`) and
    `lifecycle-messages` (7 days). Check that the NATS cluster offers 3
-   replicas, and alert on the buckets nearing their 64 MiB.
+   replicas, and alert when either bucket's stream (`KV_lifecycle-sent`,
+   `KV_lifecycle-messages`) passes 80% of its 64 MiB, on the JetStream bytes
+   metric the cluster's NATS exporter publishes. Sent keys never expire: about
+   1.2 KB per person, so 64 MiB holds about 50,000 people.
 
 10. **NATS client certificate:** mount one from the `nats` ClusterIssuer, as
     rudderstack-provider does, and set `NATS_URL`

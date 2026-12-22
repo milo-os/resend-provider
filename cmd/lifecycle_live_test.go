@@ -65,7 +65,7 @@ func TestSetupLiveRefusesMissingOrUnsafeBuckets(t *testing.T) {
 				t.Fatal(err)
 			}
 			cfg := liveConfig{natsURL: url, sentBucket: "lifecycle-sent", messagesBucket: "lifecycle-messages",
-				resendPerSecond: 2, resendMaxWait: time.Second}
+				resendPerSecond: 2, resendMaxWait: time.Second, giveUpAfter: 2 * time.Hour}
 			_, _, _, err := setupLive(ctx, cfg, liveEnv(), newLogger(), nil, nil, nil, func(error) {})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want an error containing %q", err, tc.want)

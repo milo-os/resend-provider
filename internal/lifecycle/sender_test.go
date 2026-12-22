@@ -65,7 +65,7 @@ func TestEnsureDefinitions(t *testing.T) {
 			EventSignedUp:       nil,
 			EventAgentConnected: {"via": "number"}, // drifted
 		},
-		raceOn: EventOrgMemberAdded,
+		raceOn: EventResourceCreated,
 	}
 	drift, err := newEventsSender(t, f).EnsureDefinitions(context.Background(), Catalog)
 	if err != nil {
@@ -74,8 +74,8 @@ func TestEnsureDefinitions(t *testing.T) {
 	if len(drift) != 1 || drift[0] != EventAgentConnected {
 		t.Fatalf("drift = %v, want agent.connected", drift)
 	}
-	if len(f.creates) != 2 {
-		t.Fatalf("creates = %v, want resource.created and org.member_added", f.creates)
+	if len(f.creates) != 1 || f.creates[0] != EventResourceCreated {
+		t.Fatalf("creates = %v, want resource.created only", f.creates)
 	}
 	if f.events[EventAgentConnected]["via"] != "number" {
 		t.Fatal("an existing definition was changed")
@@ -111,8 +111,6 @@ func TestPlanCall(t *testing.T) {
 		{Call{Type: "track", Event: "datumctl Used"}, EventAgentConnected, "once", map[string]any{"via": "datumctl"}},
 		{Call{Type: "track", Event: "MCP Used"}, EventAgentConnected, "once", map[string]any{"via": "mcp"}},
 		{Call{Type: "track", Event: "Workload Deployed"}, EventResourceCreated, "kind:workload", map[string]any{"kind": "workload"}},
-		{Call{Type: "track", Event: "Contributor Added", MessageID: "m", Context: CallContext{GroupID: "org-1"}},
-			EventOrgMemberAdded, "message:m", map[string]any{"org_id": "org-1"}},
 	} {
 		plan, err := PlanCall(tc.call)
 		if err != nil || plan.Event != tc.event || plan.DedupKey != tc.key {
@@ -124,8 +122,10 @@ func TestPlanCall(t *testing.T) {
 			t.Errorf("%s payload = %s, want %s", tc.call.Event, got, want)
 		}
 	}
-	if _, err := PlanCall(Call{Type: "identify"}); err == nil {
-		t.Error("an identify call was planned")
+	for _, call := range []Call{{Type: "identify"}, {Type: "track", Event: "Contributor Added", UserID: "u"}} {
+		if _, err := PlanCall(call); err == nil {
+			t.Errorf("%+v was planned", call)
+		}
 	}
 }
 
@@ -136,7 +136,7 @@ func TestCatalogCoversPayloads(t *testing.T) {
 		schemas[def.Name] = def.Schema
 	}
 	for name := range tracks {
-		plan, err := PlanCall(Call{Type: "track", Event: name, MessageID: "m", Context: CallContext{GroupID: "o"}})
+		plan, err := PlanCall(Call{Type: "track", Event: name, MessageID: "m"})
 		if err != nil {
 			t.Fatal(err)
 		}

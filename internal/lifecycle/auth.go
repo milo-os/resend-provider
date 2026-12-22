@@ -1,6 +1,6 @@
 // Package lifecycle receives lifecycle calls from RudderStack's Webhook
-// destination. This first version authenticates, parses, classifies and
-// counts calls, and sends nothing to Resend.
+// destination and, unless in dry run, sends each mapped call to Resend as an
+// event, once.
 package lifecycle
 
 import (

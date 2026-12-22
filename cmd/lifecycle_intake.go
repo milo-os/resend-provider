@@ -104,6 +104,9 @@ func createLifecycleIntakeCommand() *cobra.Command {
 		"The intake's share of Resend's 10 requests per second team limit, which transactional email shares.")
 	f.DurationVar(&cfg.live.resendMaxWait, "resend-max-wait", 5*time.Second,
 		"Longest a call waits for its share of the Resend limit before answering 429.")
+	f.DurationVar(&cfg.live.giveUpAfter, "give-up-after", 2*time.Hour,
+		"How long after a call's first failed attempt the intake stops asking RudderStack to retry it, "+
+			"answers 200 and counts it as missed. Under 170m, inside RudderStack's 180m retry window.")
 	f.BoolVar(&cfg.live.retryAmbiguous, "retry-ambiguous-sends", false,
 		"Retry sends whose outcome is unknown, such as a Resend 5xx or timeout, relying on Resend's "+
 			"Idempotency-Key. Off counts them as sent. Turn on only once staging shows Resend honours the key.")

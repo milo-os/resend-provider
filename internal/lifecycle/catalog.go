@@ -18,7 +18,6 @@ var Catalog = []Definition{
 	{Name: EventSignedUp},
 	{Name: EventAgentConnected, Schema: map[string]string{"via": schemaString}},
 	{Name: EventResourceCreated, Schema: map[string]string{"kind": schemaString}},
-	{Name: EventOrgMemberAdded, Schema: map[string]string{"org_id": schemaString}},
 }
 
 // schemaString is Resend's type for string payload fields.
@@ -35,8 +34,6 @@ type Plan struct {
 	// ledger: a person gets each (event, key) once.
 	DedupKey string
 }
-
-var errNoMessageID = errors.New("the call has no messageId to deduplicate it by")
 
 // PlanCall returns the event a mapped call becomes. The payload holds only
 // values the intake derives itself, such as the kind of resource, and the
@@ -58,15 +55,6 @@ func PlanCall(call Call) (Plan, error) {
 		// The first resource of each kind.
 		plan.DedupKey = "kind:" + mapping.kind
 		plan.Payload = map[string]any{"kind": mapping.kind}
-	case EventOrgMemberAdded:
-		// Every addition, deduplicated only against retries.
-		if call.MessageID == "" {
-			return Plan{}, errNoMessageID
-		}
-		plan.DedupKey = "message:" + call.MessageID
-		if call.Context.GroupID != "" {
-			plan.Payload = map[string]any{"org_id": call.Context.GroupID}
-		}
 	}
 	return plan, nil
 }

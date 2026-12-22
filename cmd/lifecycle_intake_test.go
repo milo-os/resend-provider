@@ -154,11 +154,39 @@ func newLoggerTo(w io.Writer) logr.Logger {
 func TestLifecycleIntakeCapsResendShare(t *testing.T) {
 	cfg := testIntakeConfig()
 	cfg.dryRun = false
-	cfg.live = liveConfig{natsURL: "nats://127.0.0.1:1", resendPerSecond: 6}
+	cfg.live = liveConfig{natsURL: "nats://127.0.0.1:1", resendPerSecond: 6, giveUpAfter: time.Hour}
 	err := runLifecycleIntake(context.Background(), cfg, env(map[string]string{
 		envIntakeToken: testIntakeToken, envLogHMACKey: testLogKey, envResendAPIKey: "re_test_not_a_real_key",
 	}), nil)
 	if err == nil || !strings.Contains(err.Error(), "at most 5") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// The intake must give up before RudderStack's retry window ends, with room
+// for its last backoff.
+func TestLifecycleIntakeCapsGiveUpAfter(t *testing.T) {
+	for _, d := range []time.Duration{0, 170 * time.Minute, 3 * time.Hour} {
+		cfg := testIntakeConfig()
+		cfg.dryRun = false
+		cfg.live = liveConfig{natsURL: "nats://127.0.0.1:1", resendPerSecond: 2, giveUpAfter: d}
+		err := runLifecycleIntake(context.Background(), cfg, env(map[string]string{
+			envIntakeToken: testIntakeToken, envLogHMACKey: testLogKey, envResendAPIKey: "re_test_not_a_real_key",
+		}), nil)
+		if err == nil || !strings.Contains(err.Error(), "--give-up-after") {
+			t.Fatalf("%s: got %v", d, err)
+		}
+	}
+}
+
+func TestLifecycleIntakeAcceptsGiveUpAfterUnderTheCap(t *testing.T) {
+	cfg := testIntakeConfig()
+	cfg.dryRun = false
+	cfg.live = liveConfig{natsURL: "nats://127.0.0.1:1", resendPerSecond: 2, giveUpAfter: 169 * time.Minute}
+	err := runLifecycleIntake(context.Background(), cfg, env(map[string]string{
+		envIntakeToken: testIntakeToken, envLogHMACKey: testLogKey, envResendAPIKey: "re_test_not_a_real_key",
+	}), nil)
+	if err == nil || strings.Contains(err.Error(), "--give-up-after") {
+		t.Fatalf("got %v, want a NATS error, not a --give-up-after one", err)
 	}
 }

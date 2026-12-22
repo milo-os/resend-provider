@@ -92,7 +92,8 @@ func (t statusTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // ResendSender sends events through Resend's API, within its own share of
 // the team's rate limit.
 type ResendSender struct {
-	client *resend.Client
+	client     *resend.Client
+	httpClient *http.Client
 	// limiter is the intake's share of Resend's per-team limit, which
 	// transactional email shares.
 	limiter *rate.Limiter
@@ -104,14 +105,15 @@ type ResendSender struct {
 // NewResendSender returns a sender using apiKey, at most perSecond requests
 // a second. A nil baseURL keeps Resend's.
 func NewResendSender(apiKey string, baseURL *url.URL, perSecond float64, maxWait time.Duration) *ResendSender {
-	client := resend.NewCustomClient(&http.Client{
+	httpClient := &http.Client{
 		Timeout:   30 * time.Second,
 		Transport: statusTransport{base: http.DefaultTransport},
-	}, apiKey)
+	}
+	client := resend.NewCustomClient(httpClient, apiKey)
 	if baseURL != nil {
 		client.BaseURL = baseURL
 	}
-	return &ResendSender{client: client, limiter: rate.NewLimiter(rate.Limit(perSecond), 1), maxWait: maxWait}
+	return &ResendSender{client: client, httpClient: httpClient, limiter: rate.NewLimiter(rate.Limit(perSecond), 1), maxWait: maxWait}
 }
 
 // wait takes a request from the intake's share of the limit, or answers

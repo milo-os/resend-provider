@@ -33,7 +33,14 @@ const (
 	OutcomeNotSent     Outcome = "not_sent"
 	// OutcomeDeferred is a call left unprocessed because its body ran out of
 	// time.
-	OutcomeDeferred          Outcome = "deferred"
+	OutcomeDeferred Outcome = "deferred"
+	// OutcomeGaveUp is a call that kept failing for longer than
+	// Processor.GiveUpAfter: the intake stops asking for retries and counts
+	// it as a miss, before RudderStack drops it without a trace.
+	OutcomeGaveUp Outcome = "gave_up"
+	// OutcomeGaveUpAgain is a call given up for an event already counted as
+	// missed by an earlier call. It is not counted again.
+	OutcomeGaveUpAgain       Outcome = "gave_up_again"
 	OutcomeLedgerUnavailable Outcome = "ledger_unavailable"
 	OutcomeLookupError       Outcome = "lookup_error"
 )
@@ -96,6 +103,13 @@ type SendMetrics struct {
 	// MarkFailed counts sends that happened but couldn't be recorded. Their
 	// claims become stale and are later counted as sent, not resent.
 	MarkFailed prometheus.Counter
+	// GaveUp counts calls the intake stopped retrying, by the outcome that
+	// kept failing. Each also counts in Misses as gave_up.
+	GaveUp *prometheus.CounterVec
+	// Untracked counts retry answers for calls the intake can't age, so it
+	// can never give up on them: no messageId and the ledger down, or the
+	// ledger down and no receivedAt.
+	Untracked prometheus.Counter
 }
 
 // NewSendMetrics registers the processor's metrics with reg.
@@ -115,10 +129,18 @@ func NewSendMetrics(reg prometheus.Registerer) *SendMetrics {
 			Help: "Sends that happened but could not be recorded in the ledger.",
 		}),
 	}
-	reg.MustRegister(m.Outcomes, m.Misses, m.MarkFailed)
+	m.GaveUp = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "resend_provider_lifecycle_gave_up_total",
+		Help: "Calls the intake stopped asking RudderStack to retry, by the outcome that kept failing.",
+	}, []string{"outcome"})
+	m.Untracked = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "resend_provider_lifecycle_retries_untracked_total",
+		Help: "Retry answers for calls the intake can't age, so it can't give up on them or count their loss.",
+	})
+	reg.MustRegister(m.Outcomes, m.Misses, m.MarkFailed, m.GaveUp, m.Untracked)
 	// Start the misses at zero, so an alert on them has a series to read.
 	for _, reason := range []string{string(OutcomeStaleClaim), string(OutcomeAmbiguous), string(OutcomeRejected),
-		string(OutcomeInvalid), missReleaseFailed} {
+		string(OutcomeInvalid), missReleaseFailed, string(OutcomeGaveUp)} {
 		m.Misses.WithLabelValues(reason)
 	}
 	return m
@@ -139,7 +161,20 @@ type Processor struct {
 	// same Idempotency-Key. When false, such a send counts as sent and as a
 	// miss. Set it only once staging shows Resend honours the key.
 	RetryAmbiguous bool
+	// GiveUpAfter is how long after a call's first failed attempt the intake
+	// stops asking RudderStack to retry it, answers 200 and counts the miss.
+	// RudderStack's router drops a job once 180 minutes have passed since its
+	// first attempt and it has been tried at least 3 times (rudder-server
+	// router/handle.go, Router.retryTimeWindow and maxFailedCountForJob), so
+	// this must stay below that. Zero never gives up.
+	GiveUpAfter time.Duration
+	// Now is the clock, for tests.
+	Now func() time.Time
 }
+
+// sendTimeout bounds one Resend send, which runs detached from the caller so
+// that a caller hanging up can't cut it short.
+const sendTimeout = 30 * time.Second
 
 // missReleaseFailed is the miss reason for a claim that a failed send
 // couldn't release. It stays pending, so no retry can send it.
@@ -162,16 +197,82 @@ func (p *Processor) Process(ctx context.Context, log logr.Logger, call Call) Out
 		event = "unknown"
 	}
 	outcome := p.process(ctx, log, call, plan, err)
+	outcome = p.maybeGiveUp(ctx, log, call, plan, outcome)
 	p.Metrics.Outcomes.WithLabelValues(event, string(outcome)).Inc()
 	switch outcome {
-	case OutcomeStaleClaim, OutcomeAmbiguous, OutcomeRejected, OutcomeInvalid:
+	case OutcomeStaleClaim, OutcomeAmbiguous, OutcomeRejected, OutcomeInvalid, OutcomeGaveUp:
 		p.Metrics.Misses.WithLabelValues(string(outcome)).Inc()
 	}
 	return outcome
 }
 
+// maybeGiveUp turns a 5xx retry answer into a counted miss once the call has
+// been failing for longer than GiveUpAfter.
+//
+// RudderStack drops a job after its retry window only when the last answer
+// was a 5xx; it retries a 429 until the job's retention runs out. So a rate
+// limited call is never given up, but its answer starts the clock, as does a
+// claim in flight, so it tracks RudderStack's first attempt.
+// A claim in flight is never given up: the other attempt may send it, and if
+// it doesn't, the stale claim is counted once, as stale_claim. The clock
+// starts at the first retry answer the intake gave, so a call arriving late,
+// such as after a RudderStack backlog, still gets its attempts.
+func (p *Processor) maybeGiveUp(ctx context.Context, log logr.Logger, call Call, plan Plan, outcome Outcome) Outcome {
+	if p.GiveUpAfter <= 0 || p.Ledger == nil || outcome.HTTPStatus() < http.StatusTooManyRequests {
+		return outcome
+	}
+	writeCtx, cancel := detached(ctx)
+	defer cancel()
+
+	var first time.Time
+	var err error
+	if call.MessageID != "" {
+		first, err = p.Ledger.FirstFailure(writeCtx, call.MessageID)
+	}
+	if outcome.HTTPStatus() < http.StatusInternalServerError || outcome == OutcomeInFlight {
+		return outcome
+	}
+	if call.MessageID == "" || err != nil {
+		// Without the ledger, age the call from when RudderStack received
+		// it. A call first seen during the outage may then be given up on
+		// its first attempt.
+		received, parseErr := time.Parse(time.RFC3339Nano, call.ReceivedAt)
+		if parseErr != nil {
+			p.Metrics.Untracked.Inc()
+			return outcome
+		}
+		first = received
+	}
+	if p.now().Sub(first) < p.GiveUpAfter {
+		return outcome
+	}
+
+	// Record the message so its copies are skipped. If the ledger is down
+	// this fails, and a later copy could be counted again.
+	p.recordMessage(writeCtx, log, call)
+	// Count each event once, however many calls for it are given up.
+	if firstGiveUp, err := p.Ledger.MarkGaveUp(writeCtx, SendKey(call.UserID, plan.Event, plan.DedupKey)); err == nil &&
+		!firstGiveUp {
+		return OutcomeGaveUpAgain
+	}
+	p.Metrics.GaveUp.WithLabelValues(string(outcome)).Inc()
+	log.Info("Stopped retrying a call that kept failing; counting it as missed",
+		"event", plan.Event, "outcome", string(outcome),
+		"userIdHash", p.LogIDs.ID(call.UserID), "messageIdHash", p.LogIDs.ID(call.MessageID))
+	return OutcomeGaveUp
+}
+
+func (p *Processor) now() time.Time {
+	if p.Now != nil {
+		return p.Now()
+	}
+	return time.Now()
+}
+
 // Defer counts a call the handler had no time left for. RudderStack retries
-// it with its body.
+// it with its body, and keeps retrying a 429 past its retry window. It writes
+// nothing to the ledger, so a slow ledger can't hold the answer past the
+// server's write timeout; the call's give-up clock starts at its next attempt.
 func (p *Processor) Defer(call Call) Outcome {
 	event := "unknown"
 	if plan, err := PlanCall(call); err == nil {
@@ -234,9 +335,14 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 		return OutcomeStaleClaim
 	}
 
-	sendErr := p.Sender.Send(ctx, SendInput{
+	// The send runs detached from the caller: a caller hanging up mid-send
+	// would otherwise leave it unclear, counted as sent and never retried.
+	// The claim still allows it only once.
+	sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
+	sendErr := p.Sender.Send(sendCtx, SendInput{
 		Event: plan.Event, ContactID: contactID, Payload: plan.Payload, IdempotencyKey: key,
 	})
+	cancelSend()
 	writeCtx, cancel := detached(ctx)
 	defer cancel()
 

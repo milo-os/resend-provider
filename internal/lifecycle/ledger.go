@@ -116,6 +116,41 @@ func (l *Ledger) RecordMessage(ctx context.Context, messageID string) error {
 	return nil
 }
 
+// FirstFailure records that a call with this messageId got an answer asking
+// RudderStack to retry, and returns when that first happened.
+func (l *Ledger) FirstFailure(ctx context.Context, messageID string) (time.Time, error) {
+	key := hashKey("failed", messageID)
+	now := l.now().UTC()
+	if _, err := l.Messages.Create(ctx, key, []byte(now.Format(time.RFC3339Nano))); err == nil {
+		return now, nil
+	} else if !errors.Is(err, jetstream.ErrKeyExists) {
+		return time.Time{}, fmt.Errorf("recording a failed attempt: %w", err)
+	}
+	entry, err := l.Messages.Get(ctx, key)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("reading a failed attempt: %w", err)
+	}
+	first, err := time.Parse(time.RFC3339Nano, string(entry.Value()))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("decoding a failed attempt: %w", err)
+	}
+	return first, nil
+}
+
+// MarkGaveUp records that the send was given up, and reports whether this
+// was the first time, so each lost event is counted once.
+func (l *Ledger) MarkGaveUp(ctx context.Context, sendKey string) (bool, error) {
+	_, err := l.Messages.Create(ctx, hashKey("gaveup", sendKey), []byte("1"))
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, jetstream.ErrKeyExists):
+		return false, nil
+	default:
+		return false, fmt.Errorf("recording a give-up: %w", err)
+	}
+}
+
 // Claim takes the send key as pending. Only one caller can hold it, because
 // the create is an atomic insert-if-absent.
 func (l *Ledger) Claim(ctx context.Context, key string) (Claim, ClaimResult, error) {

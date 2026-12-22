@@ -16,8 +16,9 @@ spec:
   storage: file
   replicas: 3
 ---
-# One key per RudderStack messageId handled, for a week, which outlasts
-# RudderStack's retries.
+# For a week, which outlasts RudderStack's retries: one key per RudderStack
+# messageId handled, one per messageId that got a retry answer, and one per
+# event given up.
 apiVersion: jetstream.nats.io/v1beta2
 kind: KeyValue
 metadata:

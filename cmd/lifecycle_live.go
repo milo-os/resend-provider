@@ -19,6 +19,14 @@ import (
 	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 )
 
+// maxGiveUpAfter keeps the intake's give-up ahead of RudderStack's. Its
+// router drops a job answered with a 5xx once 180 minutes have passed since
+// the first attempt and it has had at least 3 attempts (rudder-server
+// config/config.yaml Router.retryTimeWindow, router/handle.go
+// retryLimitReached). Retries back off up to 5 minutes (maxRetryBackoff), so
+// the last attempt can land as early as 175 minutes in; 170 leaves room.
+const maxGiveUpAfter = 170 * time.Minute
+
 // envResendAPIKey holds the Resend API key the intake sends events with.
 const envResendAPIKey = "RESEND_API_KEY"
 
@@ -34,6 +42,7 @@ type liveConfig struct {
 	resendPerSecond float64
 	resendMaxWait   time.Duration
 	retryAmbiguous  bool
+	giveUpAfter     time.Duration
 }
 
 // setupLive connects to NATS, Milo and Resend and returns a processor that
@@ -53,6 +62,9 @@ func setupLive(
 		return nil, nil, nil, fmt.Errorf("%s must be set when DRY_RUN is false", envResendAPIKey)
 	case cfg.natsURL == "":
 		return nil, nil, nil, errors.New("--nats-url must be set when DRY_RUN is false")
+	case cfg.giveUpAfter <= 0 || cfg.giveUpAfter >= maxGiveUpAfter:
+		return nil, nil, nil, fmt.Errorf("--give-up-after must be above 0 and under %s, inside RudderStack's retry window",
+			maxGiveUpAfter)
 	case cfg.resendPerSecond <= 0 || cfg.resendPerSecond > 5:
 		return nil, nil, nil, errors.New(
 			"--resend-requests-per-second must be above 0 and at most 5, half of Resend's team limit")
@@ -154,6 +166,7 @@ func setupLive(
 		Metrics:        metrics,
 		LogIDs:         logIDs,
 		RetryAmbiguous: cfg.retryAmbiguous,
+		GiveUpAfter:    cfg.giveUpAfter,
 	}, nc.IsConnected, cleanup, nil
 }
 
