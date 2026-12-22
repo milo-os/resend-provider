@@ -1,19 +1,24 @@
 # Lifecycle intake
 
 `lifecycle-intake` receives calls from RudderStack's Webhook destination at
-`POST /lifecycle/v1/rudderstack`. This version authenticates, parses,
-classifies and counts calls, and sends nothing to Resend. It holds no Resend
-API key.
+`POST /lifecycle/v1/rudderstack`, authenticates and counts them, and turns
+mapped track calls into Resend events. In dry run, the default, it only logs
+what it would send and needs neither NATS, Milo nor a Resend key.
 
 | Answer | When |
 |---|---|
-| 200 | Calls accepted and counted, including calls with no Resend output |
+| 200 | Calls handled: sent, already sent, with no Resend output, or given up and counted as missed |
 | 400 | Body isn't JSON, or a call has no `type` |
 | 401 | No accepted bearer token |
 | 404 / 405 | Another path, or a method other than POST |
 | 413 | Body over 256 KiB, or more than 100 calls in one body |
 | 415 | Content type isn't `application/json` |
-| 429 | Over 20 authenticated requests per second (burst 100); `Retry-After: 1` |
+| 422 | Resend refused an event for good; counted as a miss |
+| 429 | Over 20 authenticated requests per second (burst 100), over the intake's share of Resend's limit, or a body that ran past 10 seconds before reaching some of its calls |
+| 503 | Retry: the person has no Contact yet, another worker holds the send, the ledger or Milo is unreachable, or Resend failed before taking the event |
+
+A body is answered with the worst of its calls' answers, so one call to
+retry makes RudderStack retry the body. Calls already sent are then skipped.
 
 A body holds one call object or an array of up to 100. The intake serves
 TLS only, unless started with `--insecure-http` for local use, and accepts
@@ -35,6 +40,130 @@ log lines across the change.
 | `resend_provider_lifecycle_requests_total` | `code` |
 | `resend_provider_lifecycle_calls_total` | `type`, `result` (`mapped`, `ignored`, `anonymous`) |
 | `resend_provider_lifecycle_events_total` | `event`, `dry_run` |
+| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` |
+| `resend_provider_lifecycle_misses_total` | `reason` (`stale_claim`, `ambiguous`, `rejected`, `invalid`, `release_failed`, `gave_up`) |
+| `resend_provider_lifecycle_gave_up_total` | `outcome` that kept failing |
+| `resend_provider_lifecycle_retries_untracked_total` | |
+| `resend_provider_lifecycle_mark_sent_failures_total` | |
+| `resend_provider_lifecycle_catalog_drift_total` | |
+
+## Sending
+
+Each mapped call becomes at most one Resend event:
+
+| RudderStack track | Resend event | Payload | Sent once per |
+|---|---|---|---|
+| `Signed Up` | `user.signed_up` | | person |
+| `datumctl Used`, `MCP Used` | `agent.connected` | `via` | person |
+| `Domain Added`, `Proxy Added`, `Workload Deployed`, `Tunnel Added` | `resource.created` | `kind` | person and kind |
+
+`Contributor Added` is not sent: rudderstack-provider's rule for it sets no
+`userId`, so the call names the account that added the member, and a
+welcome would reach the wrong person. It can be mapped once that rule sets
+`userId` to the member, `object.spec.userRef.name`.
+
+The person is found through the Milo Contact for their own address. Any
+Contact may name a User: Milo's admission only checks that the User exists,
+whatever the namespace or caller. But Milo keeps Contact emails unique, and
+keeps the Contact it links to a User, whether it created `user-<name>` or
+claimed a newsletter Contact by address, at the User's current email. So the
+intake reads the User named by `userId` (a live get, one per call), and uses
+the one Contact that names that User and has exactly the User's current
+email, and that Contact's Resend contact. A Contact naming the User with any
+other address is ignored. A missing User, a User without an email, no match
+or more than one, and a Contact whose current spec the Contact controller
+hasn't handled yet (during an email change its Resend contact can still be
+the old address's) all count as no Contact yet, and are retried. Before sending,
+the intake reads the Resend contact and checks that it holds the User's
+current address: the Contact's condition alone can't show that, since the
+contact webhook stamps it with the current generation when it confirms an
+earlier update. The Contact cache can lag the API server by its watch delay;
+since the User and the Resend contact are read live and must match, a
+lagging cache can only cause a retry. The worst case is an address change
+that completes between that read and the send, a window of the limiter wait
+(up to `--resend-max-wait`, 5 seconds) and the send: that one event goes to
+the person's previous address, or, if the move already deleted that Resend
+contact, Resend refuses it and it is counted as rejected and lost.
+
+The intake's check depends on the Contact controller moving the Resend
+contact after an address change. The contact webhook can stamp the Update
+condition with the new generation before the controller has reconciled it,
+and the controller then never moves the Resend contact; the intake refuses
+to send, so nothing goes to the old address, but every event for that person
+is retried and then given up. This is existing webhook behaviour, to fix in
+a follow-up.
+
+The cache holds a hash of each Contact's address,
+never the address. At startup the intake
+creates any of these event definitions Resend lacks. It never changes or
+deletes one, and counts any whose schema differs as drift.
+
+The sent ledger lives in two NATS KV buckets. A send is claimed with an
+atomic create before it happens and marked sent after. A missed email beats a
+duplicate, so when the intake can't tell whether a send happened, it counts
+it as sent and as a miss:
+
+- a claim still pending after 5 minutes, left by a crash;
+- a Resend 5xx answer or a timeout after the request left, unless
+  `--retry-ambiguous-sends` is on;
+- a claim a failed send couldn't release, which no retry can then send.
+
+Answers that show nothing was sent are retried: Resend's 429, 409
+`concurrent_idempotent_requests`, 401, 403, 408 and 425, and requests that
+never reached Resend. Other 4xx answers are dropped and counted as rejected.
+Alert on any increase in the misses, for example
+`increase(resend_provider_lifecycle_misses_total{reason="gave_up"}[1h]) > 0`,
+and on the intake being unavailable.
+
+RudderStack's router drops a job answered with a 5xx once 180 minutes have
+passed since its first attempt and it has had 3 attempts; it retries a 429
+until the job's retention runs out (rudder-server `retryLimitReached`). So a
+call that keeps getting a 5xx answer is given up `--give-up-after` (default
+2 hours, at most 169 minutes, leaving room for RudderStack's 5 minute
+backoff) after the intake's first retry answer for it: the intake answers
+200, counts `misses{reason="gave_up"}` and `gave_up_total` by the failing
+outcome, and records the message so later copies are skipped. Each lost
+event is counted once, however many calls for it are given up; the later
+ones are `gave_up_again`. A 429 is never given up, but starts the clock.
+
+The clock starts at the intake's first retry answer, so a call RudderStack
+received long ago, such as after a backlog, still gets its attempts. A claim
+in flight is never given up; if it is never sent, it is counted once, as a
+stale claim. With the ledger down, a call is aged from its `receivedAt`
+instead, and a later copy could be counted again; a call with neither a
+ledger record nor a `receivedAt` is retried as before and counted in
+`retries_untracked_total`. So with the ledger down during a RudderStack
+backlog, a call received more than `--give-up-after` ago gets a 200 and is
+counted lost without ever being tried. Attempts that
+don't reach the processor don't start the clock: those made while the
+intake is down, answered by the request limiter's 429, or deferred by the
+body budget. RudderStack keeps retrying the 429s, but a long outage can let
+it drop a call before the intake gives up on it; the availability alert
+covers that. Reverse ETL jobs default to a 1 minute
+retry window in rudder-server, which the slice that adds them must handle.
+
+Calls run on a context detached from the request, so a client hanging up
+or the pod stopping doesn't cut a send short; shutdown waits up to 50
+seconds for them. A body starts no new call after 10 seconds and defers the
+rest with 429. The intake keeps reconnecting to NATS through an outage,
+answering 503 and reporting not ready meanwhile, and exits if the NATS
+connection or the Contact cache stops for good. At startup it refuses a
+`lifecycle-sent` bucket with a TTL, in memory, or that discards old keys.
+
+Each send carries the ledger key as Resend's `Idempotency-Key`. Resend's
+send-event docs say a repeat within 24 hours starts no new run; only staging
+can show it does, and only then should `--retry-ambiguous-sends` be turned on.
+
+A user without a Contact gets 503 so RudderStack retries. Milo creates a
+Contact only once a User is approved, and `Signed Up` arrives at sign-up, so
+until parking lands a user approved more than 2 hours after signing up
+loses that event: it is given up and counted as
+`gave_up_total{outcome="no_contact"}`.
+
+Resend's automation docs say a globally unsubscribed contact never receives
+automation emails, and a step whose topic the contact opted out of is
+skipped. Whether an event for an unsubscribed contact still starts a run is
+not documented; staging has to show it.
 
 ## Enabling it in an environment
 
@@ -50,6 +179,7 @@ add the component.
    | `LIFECYCLE_INTAKE_TOKEN` | The bearer token RudderStack sends. At least 32 characters, generated, such as 32 random bytes in base64. |
    | `LIFECYCLE_INTAKE_TOKEN_PREVIOUS` | Optional. The token being rotated out. |
    | `LIFECYCLE_LOG_HMAC_KEY` | At least 32 random bytes. Separate from the tokens. |
+   | `RESEND_API_KEY` | Only once `DRY_RUN` is `false`. A Resend key for the environment's team, ideally its own key rather than the manager's. |
 
    The intake refuses to start without a token or the log key, with a value
    holding whitespace or a control character (such as a trailing newline),
@@ -125,7 +255,49 @@ add the component.
    `https://resend.<env>.env.datum.net/lifecycle/v1/rudderstack` with the
    header `Authorization: Bearer <token>`.
 
-`DRY_RUN` stays `true`. This version refuses to start with `DRY_RUN=false`.
+### Before setting `DRY_RUN` to `false`
+
+The intake refuses to start without all of these, and starts only once the
+buckets exist, the Contact cache has synced and the event definitions exist.
+
+9. **NATS buckets:** apply `lifecycle-intake/nats` from the bundle with NACK
+   in the NATS namespace, as `rudderstack-provider-nats-config` does. It
+   creates `lifecycle-sent` (no TTL, file storage, `preventDelete`) and
+   `lifecycle-messages` (7 days). Check that the NATS cluster offers 3
+   replicas, and alert when either bucket's stream (`KV_lifecycle-sent`,
+   `KV_lifecycle-messages`) passes 80% of its 64 MiB, on the JetStream bytes
+   metric the cluster's NATS exporter publishes. Sent keys never expire: about
+   1.2 KB per person, so 64 MiB holds about 50,000 people.
+
+10. **NATS client certificate:** mount one from the `nats` ClusterIssuer, as
+    rudderstack-provider does, and set `NATS_URL`
+    (`tls://nats.nats-system.svc.cluster.local:4222`), `NATS_TLS_CERT`,
+    `NATS_TLS_KEY` and `NATS_TLS_CA`. The client needs read and write on the
+    two buckets only.
+
+11. **Milo access:** mount a kubeconfig for Milo's control plane and set
+    `KUBECONFIG`, as the webhook does, with a client certificate whose
+    identity is not `system:masters`. Apply `lifecycle-intake/milo-rbac` to
+    Milo and bind the ClusterRole `email-provider-resend-lifecycle-intake`
+    (get, list and watch on `contacts`, and get on `users`, nothing more) to
+    that identity with a ClusterRoleBinding, since the cache watches every
+    namespace. Users are read one at a time, never listed or watched, to
+    match a Contact to the User's current address. The intake holds no
+    address: the cache keeps a hash, and nothing logs or counts one.
+
+12. **Resend key:** add `RESEND_API_KEY` to the `lifecycle-intake` Secret.
+
+13. **Network policy:** allow egress to NATS on 4222, to Milo's API server,
+    and to `api.resend.com` on 443.
+
+14. **Rate share:** `RESEND_REQUESTS_PER_SECOND` (default 2, at most 5) is
+    the intake's share of Resend's 10 requests per second team limit, which
+    transactional email shares. Each send takes two requests from it, a read
+    of the Resend contact and the event, so the default sends about one
+    event a second, over 80,000 a day, against production's under 25,000
+    events a month.
+
+Then set `DRY_RUN` to `"false"`.
 
 ## Rotating the token
 

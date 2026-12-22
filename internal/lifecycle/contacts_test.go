@@ -1,0 +1,292 @@
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
+	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+)
+
+const (
+	personAddress = "person@example.test"
+	strayAddress  = "stray@example.test"
+)
+
+// testUser is the User the lookups are for.
+const testUser = "person"
+
+// milocontact is a Contact naming testUser, with address and Resend contact
+// providerID, whose current spec the Contact controller has handled.
+func milocontact(namespace, name, address, providerID string) *notificationmiloapiscomv1alpha1.Contact {
+	c := &notificationmiloapiscomv1alpha1.Contact{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Generation: 1},
+		Spec: notificationmiloapiscomv1alpha1.ContactSpec{
+			Email:      address,
+			SubjectRef: &notificationmiloapiscomv1alpha1.SubjectReference{Kind: "User", Name: testUser},
+		},
+		Status: notificationmiloapiscomv1alpha1.ContactStatus{ProviderID: providerID},
+	}
+	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{
+		Type: notificationmiloapiscomv1alpha1.ContactUpdatedCondition, Status: metav1.ConditionTrue,
+		Reason: notificationmiloapiscomv1alpha1.ContactUpdatedReason, ObservedGeneration: 1,
+	})
+	return c
+}
+
+func miloUser(address string) *iamv1alpha1.User {
+	return &iamv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: testUser},
+		Spec:       iamv1alpha1.UserSpec{Email: address},
+	}
+}
+
+func newLookup(t *testing.T, objs ...client.Object) *MiloContacts {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := notificationmiloapiscomv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := iamv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithIndex(&notificationmiloapiscomv1alpha1.Contact{}, ContactSubjectIndex, ContactSubjectIndexer).
+		WithObjects(objs...).Build()
+	return &MiloContacts{Reader: c, Users: c}
+}
+
+func expectLookup(t *testing.T, lookup *MiloContacts, wantID string, wantFound bool) {
+	t.Helper()
+	id, found, err := lookup.Lookup(context.Background(), testUser)
+	if err != nil || id != wantID || found != wantFound {
+		t.Fatalf("Lookup = %q, %v, %v; want %q, %v", id, found, err, wantID, wantFound)
+	}
+}
+
+// Milo's own Contact is found, and a Contact naming the same User with
+// another address, in another namespace or in Milo's, is ignored.
+func TestLookup_IgnoresStrayContactsNamingTheUser(t *testing.T) {
+	lookup := newLookup(t,
+		miloUser(personAddress),
+		milocontact("bbb-other", "stray", strayAddress, "resend-stray"),
+		milocontact("milo-system", "another", "other@example.test", "resend-other"),
+		milocontact("milo-system", "user-person", personAddress, "resend-person"),
+	)
+	expectLookup(t, lookup, "resend-person", true)
+}
+
+// A Contact in a namespace that sorts first, aaa, names someone's User with
+// another address. It is never used, whether or
+// not the User's own Contact exists.
+func TestLookup_EarlySortingStrayIsNeverUsed(t *testing.T) {
+	stray := milocontact("aaa", "contact", strayAddress, "resend-stray")
+	expectLookup(t, newLookup(t, miloUser(personAddress), stray.DeepCopy(),
+		milocontact("milo-system", "user-person", personAddress, "resend-person")), "resend-person", true)
+	expectLookup(t, newLookup(t, miloUser(personAddress), stray.DeepCopy()), "", false)
+}
+
+// Only stray Contacts: no match behaves like no Contact.
+func TestLookup_OnlyStrayContactsIsNoContact(t *testing.T) {
+	lookup := newLookup(t,
+		miloUser(personAddress),
+		milocontact("aaa-first-namespace", "stray", strayAddress, "resend-stray"),
+	)
+	expectLookup(t, lookup, "", false)
+}
+
+// A newsletter Contact Milo claimed by address, under any name and
+// namespace, is the User's Contact.
+func TestLookup_ClaimedNewsletterContact(t *testing.T) {
+	lookup := newLookup(t,
+		miloUser(personAddress),
+		milocontact("newsletter", "subscriber-123", personAddress, "resend-claimed"),
+	)
+	expectLookup(t, lookup, "resend-claimed", true)
+}
+
+// The match is exact, as Milo's uniqueness check is.
+func TestLookup_AddressMatchIsExact(t *testing.T) {
+	lookup := newLookup(t,
+		miloUser(personAddress),
+		milocontact("milo-system", "user-person", strings.ToUpper(personAddress), "resend-person"),
+	)
+	expectLookup(t, lookup, "", false)
+}
+
+// During an email change nothing is sent until the Contact has the new
+// address and the Contact controller has handled it, so the Resend contact
+// can't still be the one for the old address.
+func TestLookup_EmailChangeInProgress(t *testing.T) {
+	const newAddress = "person-new@example.test"
+
+	// The User changed address; Milo hasn't synced the Contact yet.
+	lookup := newLookup(t,
+		miloUser(newAddress),
+		milocontact("milo-system", "user-person", personAddress, "resend-old"),
+	)
+	expectLookup(t, lookup, "", false)
+
+	// Milo synced the Contact; the Contact controller hasn't moved the
+	// Resend contact yet.
+	synced := milocontact("milo-system", "user-person", newAddress, "resend-old")
+	synced.Generation = 2
+	lookup = newLookup(t, miloUser(newAddress), synced)
+	expectLookup(t, lookup, "", false)
+
+	// The Contact controller has handled it.
+	done := milocontact("milo-system", "user-person", newAddress, "resend-new")
+	done.Generation = 2
+	meta.SetStatusCondition(&done.Status.Conditions, metav1.Condition{
+		Type: notificationmiloapiscomv1alpha1.ContactUpdatedCondition, Status: metav1.ConditionFalse,
+		Reason: notificationmiloapiscomv1alpha1.ContactUpdatePendingReason, ObservedGeneration: 2,
+	})
+	lookup = newLookup(t, miloUser(newAddress), done)
+	expectLookup(t, lookup, "resend-new", true)
+}
+
+// A missing User, or one without an address, has no Contact.
+func TestLookup_MissingOrEmptyUser(t *testing.T) {
+	expectLookup(t, newLookup(t, milocontact("milo-system", "user-person", personAddress, "r")), "", false)
+	expectLookup(t, newLookup(t, miloUser(""),
+		milocontact("milo-system", "user-person", personAddress, "r")), "", false)
+}
+
+// failingUsers fails every User read, as an unreachable Milo does.
+type failingUsers struct{ client.Reader }
+
+func (failingUsers) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return errors.New("connection refused")
+}
+
+// A User that can't be read is an error, which is retried, never a guess.
+func TestLookup_UnreadableUserIsAnError(t *testing.T) {
+	lookup := newLookup(t, milocontact("milo-system", "user-person", personAddress, "r"))
+	lookup.Users = failingUsers{}
+	if _, found, err := lookup.Lookup(context.Background(), testUser); err == nil || found {
+		t.Fatalf("got found=%v, err=%v; want an error", found, err)
+	}
+}
+
+// Two Contacts matching can't happen under Milo's uniqueness check; if it
+// does, nothing is sent.
+func TestLookup_TwoMatchesSendNothing(t *testing.T) {
+	lookup := newLookup(t,
+		miloUser(personAddress),
+		milocontact("a", "one", personAddress, "r1"),
+		milocontact("b", "two", personAddress, "r2"),
+	)
+	expectLookup(t, lookup, "", false)
+}
+
+// The cache keeps a hash of the address, never the address, and still
+// matches.
+func TestTrimContact(t *testing.T) {
+	contact := milocontact("milo-system", "user-person", personAddress, "r")
+	contact.Spec.GivenName, contact.Spec.FamilyName = "Given", "Family"
+	contact.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "m"}}
+	contact.Annotations = map[string]string{
+		"kubectl.kubernetes.io/last-applied-configuration": `{"spec":{"email":"` + personAddress + `"}}`,
+	}
+	out, err := TrimContact(contact)
+	trimmed := out.(*notificationmiloapiscomv1alpha1.Contact)
+	if err != nil || strings.Contains(trimmed.Spec.Email, "@") || trimmed.Spec.GivenName != "" ||
+		trimmed.Spec.FamilyName != "" || trimmed.ManagedFields != nil || trimmed.Annotations != nil {
+		t.Fatalf("unexpected trimmed contact %+v", trimmed.Spec)
+	}
+	if contactEmailHash(trimmed) != emailHash(personAddress) {
+		t.Fatal("the trimmed contact no longer matches its address")
+	}
+	again, _ := TrimContact(trimmed)
+	if contactEmailHash(again.(*notificationmiloapiscomv1alpha1.Contact)) != emailHash(personAddress) {
+		t.Fatal("trimming twice changed the hash")
+	}
+}
+
+// fakeResendContacts holds the address each Resend contact has.
+type fakeResendContacts struct {
+	addresses map[string]string
+	err       error
+}
+
+func (f fakeResendContacts) ContactEmail(_ context.Context, id string) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	address, ok := f.addresses[id]
+	if !ok {
+		return "", ErrContactNotFound
+	}
+	return address, nil
+}
+
+// The Contact looks current, as when the contact webhook has stamped it,
+// but its Resend contact still holds the old address: nothing is sent until
+// the Resend contact has the User's address.
+func TestLookup_ResendContactMustHoldTheUsersAddress(t *testing.T) {
+	const newAddress = "person-new@example.test"
+	contact := milocontact("milo-system", "user-person", newAddress, "resend-1")
+	for name, tc := range map[string]struct {
+		resend    fakeResendContacts
+		wantFound bool
+		wantErr   bool
+	}{
+		"old address":         {fakeResendContacts{addresses: map[string]string{"resend-1": personAddress}}, false, false},
+		"current address":     {fakeResendContacts{addresses: map[string]string{"resend-1": newAddress}}, true, false},
+		"stored in lowercase": {fakeResendContacts{addresses: map[string]string{"resend-1": strings.ToLower(newAddress)}}, true, false},
+		"gone from Resend":    {fakeResendContacts{addresses: map[string]string{}}, false, false},
+		"Resend unreachable":  {fakeResendContacts{err: errors.New("resend request failed")}, false, true},
+		"rate limited":        {fakeResendContacts{err: ErrRateLimited}, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lookup := newLookup(t, miloUser(newAddress), contact.DeepCopy())
+			lookup.Resend = tc.resend
+			id, found, err := lookup.Lookup(context.Background(), testUser)
+			if found != tc.wantFound || (err != nil) != tc.wantErr || (found && id != "resend-1") {
+				t.Fatalf("got %q, %v, %v", id, found, err)
+			}
+			// A rate limit must stay recognisable, so it is answered 429 and
+			// never given up.
+			if errors.Is(tc.resend.err, ErrRateLimited) && !errors.Is(err, ErrRateLimited) {
+				t.Fatalf("the rate limit was lost from %v", err)
+			}
+		})
+	}
+}
+
+// A restricted key's 403 on the Resend contact read is logged with its
+// status and name, through the real sender.
+func TestProcess_ResendReadRefusalIsLoggedWithStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"statusCode":403,"name":"restricted_api_key","message":"` + personAddress + `"}`))
+	}))
+	t.Cleanup(srv.Close)
+	base, _ := url.Parse(srv.URL + "/")
+	lookup := newLookup(t, miloUser(personAddress),
+		milocontact("milo-system", "user-person", personAddress, "resend-1"))
+	lookup.Resend = NewResendSender("re_test", base, 1000, time.Second)
+
+	h := newHarness(t)
+	h.processor.Contacts = lookup
+	call := Call{Type: "track", Event: "Signed Up", UserID: testUser, MessageID: "m-1"}
+	if got := h.process(t, call); got != OutcomeLookupError {
+		t.Fatalf("got %s", got)
+	}
+	logs := h.logs.String()
+	if !strings.Contains(logs, `"source"="resend"`) || !strings.Contains(logs, "403 restricted_api_key") ||
+		strings.Contains(logs, personAddress) {
+		t.Fatalf("want the source and status, and no address, in:\n%s", logs)
+	}
+}

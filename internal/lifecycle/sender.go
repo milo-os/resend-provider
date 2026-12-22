@@ -92,7 +92,8 @@ func (t statusTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // ResendSender sends events through Resend's API, within its own share of
 // the team's rate limit.
 type ResendSender struct {
-	client *resend.Client
+	client     *resend.Client
+	httpClient *http.Client
 	// limiter is the intake's share of Resend's per-team limit, which
 	// transactional email shares.
 	limiter *rate.Limiter
@@ -104,14 +105,15 @@ type ResendSender struct {
 // NewResendSender returns a sender using apiKey, at most perSecond requests
 // a second. A nil baseURL keeps Resend's.
 func NewResendSender(apiKey string, baseURL *url.URL, perSecond float64, maxWait time.Duration) *ResendSender {
-	client := resend.NewCustomClient(&http.Client{
+	httpClient := &http.Client{
 		Timeout:   30 * time.Second,
 		Transport: statusTransport{base: http.DefaultTransport},
-	}, apiKey)
+	}
+	client := resend.NewCustomClient(httpClient, apiKey)
 	if baseURL != nil {
 		client.BaseURL = baseURL
 	}
-	return &ResendSender{client: client, limiter: rate.NewLimiter(rate.Limit(perSecond), 1), maxWait: maxWait}
+	return &ResendSender{client: client, httpClient: httpClient, limiter: rate.NewLimiter(rate.Limit(perSecond), 1), maxWait: maxWait}
 }
 
 // wait takes a request from the intake's share of the limit, or answers
@@ -140,17 +142,17 @@ func classify(err error) error {
 		switch {
 		case status.Status == http.StatusConflict && status.Name == nameConcurrentIdempotent:
 			// The first request with this key is still running.
-			return fmt.Errorf("%w: %s", ErrRateLimited, status)
+			return fmt.Errorf("%w: %w", ErrRateLimited, status)
 		case status.Status == http.StatusConflict && status.Name == nameInvalidIdempotent:
 			// The key was used before, so the first request was accepted.
-			return fmt.Errorf("%w: %s", ErrAlreadyAccepted, status)
+			return fmt.Errorf("%w: %w", ErrAlreadyAccepted, status)
 		case status.Status == http.StatusUnauthorized, status.Status == http.StatusForbidden,
 			status.Status == http.StatusRequestTimeout, status.Status == http.StatusTooEarly:
 			// A key or timing problem: Resend did nothing, and a retry can
 			// succeed once it's fixed.
-			return fmt.Errorf("%w: %s", ErrNotSent, status)
+			return fmt.Errorf("%w: %w", ErrNotSent, status)
 		case status.Status >= 400 && status.Status < 500:
-			return fmt.Errorf("%w: %s", ErrRejected, status)
+			return fmt.Errorf("%w: %w", ErrRejected, status)
 		default:
 			return status
 		}
@@ -204,6 +206,27 @@ func (s *ResendSender) Send(ctx context.Context, in SendInput) error {
 	}
 	return nil
 }
+
+// ContactEmail returns the address a Resend contact holds. A contact Resend
+// doesn't have is ErrContactNotFound. The address is only compared, never
+// logged.
+func (s *ResendSender) ContactEmail(ctx context.Context, contactID string) (string, error) {
+	if err := s.wait(ctx); err != nil {
+		return "", err
+	}
+	contact, err := s.client.Contacts.GetWithContext(ctx, &resend.GetContactOptions{Id: url.PathEscape(contactID)})
+	if err != nil {
+		var status *statusError
+		if errors.As(err, &status) && status.Status == http.StatusNotFound {
+			return "", ErrContactNotFound
+		}
+		return "", fmt.Errorf("reading the Resend contact: %w", classify(err))
+	}
+	return contact.Email, nil
+}
+
+// ErrContactNotFound means Resend has no contact with the ID.
+var ErrContactNotFound = errors.New("resend has no such contact")
 
 // EnsureDefinitions creates every catalog event Resend lacks. A name that
 // already exists counts as success, including when another process created

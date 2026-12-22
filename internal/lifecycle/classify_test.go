@@ -13,7 +13,8 @@ func TestClassify(t *testing.T) {
 		{Call{Type: "track", Event: "Signed Up", UserID: "u"}, Classification{"track", ResultMapped, "user.signed_up"}},
 		{Call{Type: "track", Event: "datumctl Used", UserID: "u"}, Classification{"track", ResultMapped, "agent.connected"}},
 		{Call{Type: "track", Event: "Tunnel Added", UserID: "u"}, Classification{"track", ResultMapped, "resource.created"}},
-		{Call{Type: "track", Event: "Contributor Added", UserID: "u"}, Classification{"track", ResultMapped, "org.member_added"}},
+		// The rule names the account that added the member, not the member.
+		{Call{Type: "track", Event: "Contributor Added", UserID: "u"}, Classification{"track", ResultIgnored, ""}},
 		{Call{Type: "track", Event: "Signed Up", AnonymousID: "a"}, Classification{"track", ResultAnonymous, ""}},
 		{Call{Type: "track", Event: "Something Else", UserID: "u"}, Classification{"track", ResultIgnored, ""}},
 		{Call{Type: "identify", UserID: "u"}, Classification{"identify", ResultIgnored, ""}},

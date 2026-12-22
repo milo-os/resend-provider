@@ -42,9 +42,14 @@ func newTestIntake(t *testing.T, limiter *rate.Limiter, maxBody int64) *testInta
 	if err != nil {
 		t.Fatal(err)
 	}
-	metrics := NewMetrics(prometheus.NewRegistry())
+	reg := prometheus.NewRegistry()
+	metrics := NewMetrics(reg)
+	processor := &Processor{DryRun: true, Metrics: NewSendMetrics(reg), LogIDs: ids}
 	return &testIntake{
-		handler: NewHandler(Options{Auth: auth, LogIDs: ids, Metrics: metrics, Limiter: limiter, MaxBodyBytes: maxBody, DryRun: true}),
+		handler: NewHandler(Options{
+			Auth: auth, LogIDs: ids, Metrics: metrics, Limiter: limiter, MaxBodyBytes: maxBody,
+			DryRun: true, Processor: processor,
+		}),
 		metrics: metrics,
 		logs:    &strings.Builder{},
 		logIDs:  ids,

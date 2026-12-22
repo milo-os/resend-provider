@@ -1,0 +1,207 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+	"time"
+
+	"github.com/go-logr/logr"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/prometheus/client_golang/prometheus"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	k8sconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
+
+	"go.miloapis.com/email-provider-resend/internal/lifecycle"
+	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
+	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
+)
+
+// maxGiveUpAfter keeps the intake's give-up ahead of RudderStack's. Its
+// router drops a job answered with a 5xx once 180 minutes have passed since
+// the first attempt and it has had at least 3 attempts (rudder-server
+// config/config.yaml Router.retryTimeWindow, router/handle.go
+// retryLimitReached). Retries back off up to 5 minutes (maxRetryBackoff), so
+// the last attempt can land as early as 175 minutes in; 170 leaves room.
+const maxGiveUpAfter = 170 * time.Minute
+
+// envResendAPIKey holds the Resend API key the intake sends events with.
+const envResendAPIKey = "RESEND_API_KEY"
+
+// liveConfig holds what sending needs: NATS for the ledger, Milo for
+// Contacts, and Resend.
+type liveConfig struct {
+	natsURL         string
+	natsTLSCert     string
+	natsTLSKey      string
+	natsTLSCA       string
+	sentBucket      string
+	messagesBucket  string
+	resendPerSecond float64
+	resendMaxWait   time.Duration
+	retryAmbiguous  bool
+	giveUpAfter     time.Duration
+}
+
+// setupLive connects to NATS, Milo and Resend and returns a processor that
+// sends. It fails rather than start half-connected. The returned function
+// closes the connections.
+//
+// fatal is called if NATS closes for good or the Contact cache stops after
+// startup, so the process exits and is restarted rather than answering 503
+// for ever. ready reports whether NATS is connected.
+func setupLive(
+	ctx context.Context, cfg liveConfig, getenv func(string) string, log logr.Logger,
+	reg prometheus.Registerer, logIDs *lifecycle.LogIDs, metrics *lifecycle.SendMetrics, fatal func(error),
+) (processor *lifecycle.Processor, ready func() bool, cleanup func(), err error) {
+	apiKey := getenv(envResendAPIKey)
+	switch {
+	case apiKey == "":
+		return nil, nil, nil, fmt.Errorf("%s must be set when DRY_RUN is false", envResendAPIKey)
+	case cfg.natsURL == "":
+		return nil, nil, nil, errors.New("--nats-url must be set when DRY_RUN is false")
+	case cfg.giveUpAfter <= 0 || cfg.giveUpAfter >= maxGiveUpAfter:
+		return nil, nil, nil, fmt.Errorf("--give-up-after must be above 0 and under %s, inside RudderStack's retry window",
+			maxGiveUpAfter)
+	case cfg.resendPerSecond <= 0 || cfg.resendPerSecond > 5:
+		return nil, nil, nil, errors.New(
+			"--resend-requests-per-second must be above 0 and at most 5, half of Resend's team limit")
+	}
+
+	var closing atomic.Bool
+	opts := []nats.Option{
+		nats.Name("email-provider-resend-lifecycle-intake"),
+		// Keep reconnecting through a NATS outage; calls get 503 meanwhile.
+		nats.MaxReconnects(-1),
+		nats.ClosedHandler(func(*nats.Conn) {
+			if !closing.Load() {
+				fatal(errors.New("the NATS connection closed"))
+			}
+		}),
+	}
+	if cfg.natsTLSCA != "" {
+		opts = append(opts, nats.RootCAs(cfg.natsTLSCA))
+	}
+	if cfg.natsTLSCert != "" {
+		opts = append(opts, nats.ClientCert(cfg.natsTLSCert, cfg.natsTLSKey))
+	}
+	nc, err := nats.Connect(cfg.natsURL, opts...)
+	if err != nil {
+		return nil, nil, nil, errors.New("connecting to NATS failed")
+	}
+	cleanup = func() { closing.Store(true); nc.Close() }
+	fail := func(err error) (*lifecycle.Processor, func() bool, func(), error) {
+		cleanup()
+		return nil, nil, nil, err
+	}
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return fail(fmt.Errorf("creating JetStream context: %w", err))
+	}
+	// The buckets are created by NACK; the intake never creates or changes
+	// them.
+	sent, err := js.KeyValue(ctx, cfg.sentBucket)
+	if err != nil {
+		return fail(fmt.Errorf("opening KV bucket %s: %w", cfg.sentBucket, err))
+	}
+	messages, err := js.KeyValue(ctx, cfg.messagesBucket)
+	if err != nil {
+		return fail(fmt.Errorf("opening KV bucket %s: %w", cfg.messagesBucket, err))
+	}
+	if err := checkSentBucket(ctx, sent); err != nil {
+		return fail(err)
+	}
+
+	restConfig, err := k8sconfig.GetConfig()
+	if err != nil {
+		return fail(fmt.Errorf("loading the Milo kubeconfig: %w", err))
+	}
+	scheme := runtime.NewScheme()
+	if err := notificationmiloapiscomv1alpha1.AddToScheme(scheme); err != nil {
+		return fail(err)
+	}
+	if err := iamv1alpha1.AddToScheme(scheme); err != nil {
+		return fail(err)
+	}
+	// Users are read live, one get per lookup, so the address compared is
+	// the User's current one; the role grants get on users and nothing more.
+	users, err := client.New(restConfig, client.Options{Scheme: scheme})
+	if err != nil {
+		return fail(fmt.Errorf("creating the Milo client: %w", err))
+	}
+	contactCache, err := cache.New(restConfig, cache.Options{Scheme: scheme, DefaultTransform: lifecycle.TrimContact})
+	if err != nil {
+		return fail(fmt.Errorf("creating the Contact cache: %w", err))
+	}
+	if err := contactCache.IndexField(ctx, &notificationmiloapiscomv1alpha1.Contact{},
+		lifecycle.ContactSubjectIndex, lifecycle.ContactSubjectIndexer); err != nil {
+		return fail(fmt.Errorf("indexing Contacts: %w", err))
+	}
+	cacheCtx, stopCache := context.WithCancel(ctx)
+	cleanup = func() { closing.Store(true); stopCache(); nc.Close() }
+	go func() {
+		err := contactCache.Start(cacheCtx)
+		if cacheCtx.Err() == nil {
+			fatal(fmt.Errorf("the Contact cache stopped: %w", err))
+		}
+	}()
+	syncCtx, cancelSync := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancelSync()
+	if !contactCache.WaitForCacheSync(syncCtx) {
+		return fail(errors.New("the Contact cache did not sync"))
+	}
+
+	sender := lifecycle.NewResendSender(apiKey, nil, cfg.resendPerSecond, cfg.resendMaxWait)
+	drift, err := sender.EnsureDefinitions(ctx, lifecycle.Catalog)
+	if err != nil {
+		return fail(fmt.Errorf("ensuring Resend event definitions: %w", err))
+	}
+	driftTotal := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "resend_provider_lifecycle_catalog_drift_total",
+		Help: "Resend event definitions whose schema differs from the intake's catalog, counted at startup.",
+	})
+	reg.MustRegister(driftTotal)
+	if len(drift) > 0 {
+		driftTotal.Add(float64(len(drift)))
+		log.Info("Resend event definitions differ from the catalog and were left unchanged", "events", drift)
+	}
+
+	return &lifecycle.Processor{
+		Ledger:         &lifecycle.Ledger{Sent: sent, Messages: messages},
+		Sender:         sender,
+		Contacts:       &lifecycle.MiloContacts{Reader: contactCache, Users: users, Resend: sender},
+		Metrics:        metrics,
+		LogIDs:         logIDs,
+		RetryAmbiguous: cfg.retryAmbiguous,
+		GiveUpAfter:    cfg.giveUpAfter,
+	}, nc.IsConnected, cleanup, nil
+}
+
+// checkSentBucket refuses a sent bucket that could forget a send: one with a
+// TTL, in memory, or that discards old keys when full. Any of these would let
+// a once-only event be sent again.
+func checkSentBucket(ctx context.Context, sent jetstream.KeyValue) error {
+	status, err := sent.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("reading KV bucket %s: %w", sent.Bucket(), err)
+	}
+	if status.TTL() != 0 {
+		return fmt.Errorf("KV bucket %s has a TTL of %s; sent keys must never expire", sent.Bucket(), status.TTL())
+	}
+	bucket, ok := status.(*jetstream.KeyValueBucketStatus)
+	if !ok {
+		return fmt.Errorf("KV bucket %s: unexpected status type %T", sent.Bucket(), status)
+	}
+	config := bucket.StreamInfo().Config
+	if config.Storage != jetstream.FileStorage {
+		return fmt.Errorf("KV bucket %s is not stored on file", sent.Bucket())
+	}
+	if config.Discard != jetstream.DiscardNew {
+		return fmt.Errorf("KV bucket %s discards old keys when full", sent.Bucket())
+	}
+	return nil
+}

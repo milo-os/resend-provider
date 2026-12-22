@@ -7,22 +7,16 @@ import (
 	"fmt"
 )
 
-// Call is the part of a RudderStack call the intake reads. Traits and
-// properties are not decoded, and of the context only the organization, so
-// none of them can reach a log.
+// Call is the part of a RudderStack call the intake reads. Traits,
+// properties and context are not decoded, so they can't reach a log.
 type Call struct {
-	Type        string      `json:"type"`
-	Event       string      `json:"event"`
-	UserID      string      `json:"userId"`
-	AnonymousID string      `json:"anonymousId"`
-	MessageID   string      `json:"messageId"`
-	Context     CallContext `json:"context"`
-}
-
-// CallContext is the part of a call's context the intake reads.
-type CallContext struct {
-	// GroupID is the organization an organization-scoped call is about.
-	GroupID string `json:"groupId"`
+	Type        string `json:"type"`
+	Event       string `json:"event"`
+	UserID      string `json:"userId"`
+	AnonymousID string `json:"anonymousId"`
+	MessageID   string `json:"messageId"`
+	// ReceivedAt is when RudderStack received the call.
+	ReceivedAt string `json:"receivedAt"`
 }
 
 // Results of classifying a call.
@@ -40,7 +34,6 @@ const (
 	EventSignedUp        = "user.signed_up"
 	EventAgentConnected  = "agent.connected"
 	EventResourceCreated = "resource.created"
-	EventOrgMemberAdded  = "org.member_added"
 )
 
 // trackMapping is what one RudderStack track event becomes.
@@ -51,6 +44,11 @@ type trackMapping struct {
 }
 
 // tracks maps RudderStack track events to the Resend events they become.
+//
+// Contributor Added is left out: rudderstack-provider's rule for it sets no
+// userId, so the call names the account that added the member, not the
+// member, and a welcome would reach the wrong person. It can be mapped once
+// the rule sets userId to the member.
 var tracks = map[string]trackMapping{
 	"Signed Up":         {event: EventSignedUp},
 	"datumctl Used":     {event: EventAgentConnected, via: "datumctl"},
@@ -59,7 +57,6 @@ var tracks = map[string]trackMapping{
 	"Proxy Added":       {event: EventResourceCreated, kind: "proxy"},
 	"Workload Deployed": {event: EventResourceCreated, kind: "workload"},
 	"Tunnel Added":      {event: EventResourceCreated, kind: "tunnel"},
-	"Contributor Added": {event: EventOrgMemberAdded},
 }
 
 // callTrack is the type of RudderStack's track calls.

@@ -337,24 +337,41 @@ func TestProcess_RetryAmbiguousReusesIdempotencyKey(t *testing.T) {
 	}
 }
 
-// A timeout after the request left is ambiguous: counted as sent and missed.
+// A Resend timeout after the request left is ambiguous: counted as sent and
+// missed.
 func TestProcess_TimeoutCountsAsSent(t *testing.T) {
 	h := newHarness(t)
+	sender := h.processor.Sender.(*ResendSender)
+	sender.httpClient.Timeout = 50 * time.Millisecond
 	h.resend.mu.Lock()
 	h.resend.delay = 200 * time.Millisecond
 	h.resend.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	got := h.processor.Process(ctx, h.log, signedUpCall("m-1"))
+	got := h.process(t, signedUpCall("m-1"))
 	if got != OutcomeAmbiguous || h.misses(OutcomeAmbiguous) != 1 {
 		t.Fatalf("got %s, misses %v", got, h.misses(OutcomeAmbiguous))
 	}
-	// The ledger write ran despite the cancelled request, so a retry skips.
 	h.resend.mu.Lock()
 	h.resend.delay = 0
 	h.resend.mu.Unlock()
 	if got := h.process(t, signedUpCall("m-2")); got != OutcomeDuplicate {
 		t.Fatalf("after a timeout: got %s, want duplicate", got)
+	}
+}
+
+// The caller hangs up while the send waits for the limiter. The send runs
+// detached, so it happens once and counts as sent, not as unclear.
+func TestProcess_CallerHangingUpDoesNotCutTheSend(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	h.processor.Sender = hangUpFirst{next: h.processor.Sender, cancel: cancel}
+	if got := h.processor.Process(ctx, h.log, signedUpCall("m-1")); got != OutcomeSent {
+		t.Fatalf("got %s, want sent", got)
+	}
+	if h.resend.count() != 1 {
+		t.Fatalf("sends = %d, want 1", h.resend.count())
+	}
+	if got := h.process(t, signedUpCall("m-1")); got != OutcomeDuplicate || h.resend.count() != 1 {
+		t.Fatalf("retry: got %s with %d sends", got, h.resend.count())
 	}
 }
 
@@ -386,6 +403,17 @@ func TestProcess_LedgerWritesSurviveCancelledRequest(t *testing.T) {
 	if testutil.ToFloat64(h.metrics.MarkFailed) != 0 {
 		t.Fatal("marking the send failed")
 	}
+}
+
+// hangUpFirst cancels the caller's context before passing the send on.
+type hangUpFirst struct {
+	next   Sender
+	cancel context.CancelFunc
+}
+
+func (h hangUpFirst) Send(ctx context.Context, in SendInput) error {
+	h.cancel()
+	return h.next.Send(ctx, in)
 }
 
 type cancellingSender struct {
@@ -465,14 +493,6 @@ func TestProcess_DryRunWritesNothing(t *testing.T) {
 	h.processor.DryRun = false
 	if got := h.process(t, signedUpCall("m-1")); got != OutcomeSent {
 		t.Fatalf("dry run left a ledger entry: got %s", got)
-	}
-}
-
-func TestProcess_MemberAddedWithoutMessageIDIsAMiss(t *testing.T) {
-	h := newHarness(t)
-	got := h.process(t, Call{Type: "track", Event: "Contributor Added", UserID: userID})
-	if got != OutcomeInvalid || h.misses(OutcomeInvalid) != 1 || h.resend.count() != 0 {
-		t.Fatalf("got %s, misses %v", got, h.misses(OutcomeInvalid))
 	}
 }
 

@@ -1,0 +1,168 @@
+package lifecycle
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+
+	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
+	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// ContactSubjectIndex indexes Milo Contacts by the name of the User they
+// name. RudderStack's userId is that name.
+const ContactSubjectIndex = "lifecycle-contact-user"
+
+// ContactSubjectIndexer is the index function for ContactSubjectIndex.
+func ContactSubjectIndexer(obj client.Object) []string {
+	contact, ok := obj.(*notificationmiloapiscomv1alpha1.Contact)
+	if !ok || contact.Spec.SubjectRef == nil || contact.Spec.SubjectRef.Kind != "User" || contact.Spec.SubjectRef.Name == "" {
+		return nil
+	}
+	return []string{contact.Spec.SubjectRef.Name}
+}
+
+// emailHashPrefix marks a Contact email the cache has replaced by its hash.
+const emailHashPrefix = "sha256:"
+
+// emailHash is how the intake holds an address: a SHA-256 of it exactly as
+// written, since Milo's uniqueness check on Contact emails compares them
+// exactly too.
+func emailHash(email string) string {
+	sum := sha256.Sum256([]byte(email))
+	return emailHashPrefix + hex.EncodeToString(sum[:])
+}
+
+// contactEmailHash is a Contact's email as a hash, whether the cache already
+// replaced it or not.
+func contactEmailHash(contact *notificationmiloapiscomv1alpha1.Contact) string {
+	if strings.HasPrefix(contact.Spec.Email, emailHashPrefix) {
+		return contact.Spec.Email
+	}
+	return emailHash(contact.Spec.Email)
+}
+
+// TrimContact is a cache transform that keeps only what lookups need. It
+// drops managed fields, annotations (kubectl's last-applied-configuration
+// holds the whole spec) and names, and replaces the email address by its
+// hash, so the intake's memory holds no address.
+func TrimContact(obj any) (any, error) {
+	if contact, ok := obj.(*notificationmiloapiscomv1alpha1.Contact); ok {
+		contact.ManagedFields = nil
+		contact.Annotations = nil
+		if contact.Spec.Email != "" {
+			contact.Spec.Email = contactEmailHash(contact)
+		}
+		contact.Spec.GivenName = ""
+		contact.Spec.FamilyName = ""
+	}
+	return obj, nil
+}
+
+// MiloContacts finds a person's Resend contact through the Milo Contact for
+// their own address.
+//
+// Any Contact may name a User: Milo's admission only checks that the User
+// exists, whatever the namespace or caller. But it keeps Contact emails
+// unique, and Milo's user contact controller keeps the Contact it links to
+// a User, whether it created it or claimed one by address, at the User's
+// current email. So the Contact that names the User and has the User's
+// current email is that one, and no other Contact can match.
+type MiloContacts struct {
+	// Reader lists Contacts, from a cache indexed by ContactSubjectIndex.
+	Reader client.Reader
+	// Users reads Users live, with get only, so the address compared is the
+	// User's current one.
+	Users client.Reader
+	// Resend reads the address a Resend contact holds, to check it is the
+	// User's current one before anything is sent to it.
+	Resend ResendContacts
+}
+
+// ErrResendRead marks a lookup that failed reading the Resend contact rather
+// than Milo.
+var ErrResendRead = errors.New("reading the Resend contact")
+
+// ResendContacts reads Resend contacts.
+type ResendContacts interface {
+	// ContactEmail returns the address a Resend contact holds, or
+	// ErrContactNotFound.
+	ContactEmail(ctx context.Context, contactID string) (string, error)
+}
+
+// Lookup satisfies ContactLookup. found is false, and the call is retried,
+// when the User is missing or has no email, when no Contact (or more than
+// one) names the User with its address, while the Contact controller hasn't
+// yet handled the Contact's current spec, and when the Resend contact
+// doesn't hold the User's current address. During an email change the
+// Contact's Resend contact can still be the old address's, and the
+// condition alone can't rule that out: the contact webhook stamps it with
+// the current generation when it confirms an earlier update.
+func (m *MiloContacts) Lookup(ctx context.Context, userID string) (string, bool, error) {
+	if userID == "" {
+		return "", false, nil
+	}
+	user := &iamv1alpha1.User{}
+	if err := m.Users.Get(ctx, client.ObjectKey{Name: userID}, user); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("reading the user: %w", err)
+	}
+	if user.Spec.Email == "" {
+		return "", false, nil
+	}
+	want := emailHash(user.Spec.Email)
+
+	contacts := &notificationmiloapiscomv1alpha1.ContactList{}
+	if err := m.Reader.List(ctx, contacts, client.MatchingFields{ContactSubjectIndex: userID}); err != nil {
+		return "", false, fmt.Errorf("listing contacts: %w", err)
+	}
+	var match *notificationmiloapiscomv1alpha1.Contact
+	for i := range contacts.Items {
+		contact := &contacts.Items[i]
+		if !contact.DeletionTimestamp.IsZero() || contactEmailHash(contact) != want {
+			continue
+		}
+		if match != nil {
+			// Milo's uniqueness check makes this impossible; send nothing
+			// rather than guess.
+			return "", false, nil
+		}
+		match = contact
+	}
+	if match == nil || !resendContactCurrent(match) || match.Status.ProviderID == "" {
+		return "", false, nil
+	}
+	if m.Resend != nil {
+		address, err := m.Resend.ContactEmail(ctx, match.Status.ProviderID)
+		if errors.Is(err, ErrContactNotFound) {
+			return "", false, nil
+		}
+		if err != nil {
+			if errors.Is(err, ErrRateLimited) {
+				return "", false, err
+			}
+			return "", false, fmt.Errorf("%w: %w", ErrResendRead, err)
+		}
+		// Resend may store an address in another case.
+		if !strings.EqualFold(address, user.Spec.Email) {
+			return "", false, nil
+		}
+	}
+	return match.Status.ProviderID, true, nil
+}
+
+// resendContactCurrent reports whether the Contact controller has handled
+// the Contact's current spec. Until it has, status.providerID can still name
+// the Resend contact for an address the Contact no longer has.
+func resendContactCurrent(contact *notificationmiloapiscomv1alpha1.Contact) bool {
+	cond := meta.FindStatusCondition(contact.Status.Conditions, notificationmiloapiscomv1alpha1.ContactUpdatedCondition)
+	return cond != nil && cond.ObservedGeneration == contact.Generation
+}

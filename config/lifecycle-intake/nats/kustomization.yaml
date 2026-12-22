@@ -1,0 +1,6 @@
+# The lifecycle intake's KV buckets, applied by NACK in the NATS namespace.
+# The intake never creates or changes them. Not part of config/default.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - keyvalue.yaml
