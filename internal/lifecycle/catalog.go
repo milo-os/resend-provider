@@ -36,8 +36,8 @@ type Plan struct {
 }
 
 // PlanCall returns the event a mapped call becomes. The payload holds only
-// values the intake derives itself, such as the kind of resource, and the
-// organization's name; never traits or properties.
+// values the intake derives itself, such as the kind of resource; never
+// traits or properties.
 func PlanCall(call Call) (Plan, error) {
 	mapping, ok := tracks[call.Event]
 	if !ok || call.Type != callTrack {

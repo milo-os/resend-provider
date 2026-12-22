@@ -62,8 +62,27 @@ Each mapped call becomes at most one Resend event:
 welcome would reach the wrong person. It can be mapped once that rule sets
 `userId` to the member, `object.spec.userRef.name`.
 
-The person is found through their Milo Contact: the Contact whose subject is
-the User named by `userId`, and its Resend contact ID. At startup the intake
+The person is found through the Milo Contact for their own address. Any
+Contact may name a User: Milo's admission only checks that the User exists,
+whatever the namespace or caller. But Milo keeps Contact emails unique, and
+keeps the Contact it links to a User, whether it created `user-<name>` or
+claimed a newsletter Contact by address, at the User's current email. So the
+intake reads the User named by `userId` (a live get, one per call), and uses
+the one Contact that names that User and has exactly the User's current
+email, and that Contact's Resend contact. A Contact naming the User with any
+other address is ignored. A missing User, a User without an email, no match
+or more than one, and a Contact whose current spec the Contact controller
+hasn't handled yet (during an email change its Resend contact can still be
+the old address's) all count as no Contact yet, and are retried. Before sending,
+the intake reads the Resend contact and checks that it holds the User's
+current address: the Contact's condition alone can't show that, since the
+contact webhook stamps it with the current generation when it confirms an
+earlier update. The Contact cache can lag the API server by its watch delay;
+since the User and the Resend contact are read live and must match, a
+lagging cache can only cause a retry. The worst case is an address change
+that completes in the moment between that read and the send, which sends
+that one event to the address the person had a second earlier. The cache holds a hash of each Contact's address,
+never the address. At startup the intake
 creates any of these event definitions Resend lacks. It never changes or
 deletes one, and counts any whose schema differs as drift.
 
@@ -245,9 +264,11 @@ buckets exist, the Contact cache has synced and the event definitions exist.
     `KUBECONFIG`, as the webhook does, with a client certificate whose
     identity is not `system:masters`. Apply `lifecycle-intake/milo-rbac` to
     Milo and bind the ClusterRole `email-provider-resend-lifecycle-intake`
-    (get, list and watch on `contacts`, nothing more) to that identity with
-    a ClusterRoleBinding, since the cache watches every namespace. The cache
-    keeps no email address or names.
+    (get, list and watch on `contacts`, and get on `users`, nothing more) to
+    that identity with a ClusterRoleBinding, since the cache watches every
+    namespace. Users are read one at a time, never listed or watched, to
+    match a Contact to the User's current address. The intake holds no
+    address: the cache keeps a hash, and nothing logs or counts one.
 
 12. **Resend key:** add `RESEND_API_KEY` to the `lifecycle-intake` Secret.
 

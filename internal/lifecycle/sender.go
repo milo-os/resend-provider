@@ -207,6 +207,27 @@ func (s *ResendSender) Send(ctx context.Context, in SendInput) error {
 	return nil
 }
 
+// ContactEmail returns the address a Resend contact holds. A contact Resend
+// doesn't have is ErrContactNotFound. The address is only compared, never
+// logged.
+func (s *ResendSender) ContactEmail(ctx context.Context, contactID string) (string, error) {
+	if err := s.wait(ctx); err != nil {
+		return "", err
+	}
+	contact, err := s.client.Contacts.GetWithContext(ctx, &resend.GetContactOptions{Id: url.PathEscape(contactID)})
+	if err != nil {
+		var status *statusError
+		if errors.As(err, &status) && status.Status == http.StatusNotFound {
+			return "", ErrContactNotFound
+		}
+		return "", fmt.Errorf("reading the Resend contact: %w", classify(err))
+	}
+	return contact.Email, nil
+}
+
+// ErrContactNotFound means Resend has no contact with the ID.
+var ErrContactNotFound = errors.New("resend has no such contact")
+
 // EnsureDefinitions creates every catalog event Resend lacks. A name that
 // already exists counts as success, including when another process created
 // it first. An existing definition whose schema differs is left alone and

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -177,5 +178,33 @@ func TestSend_CancelledWhileWaitingIsNotSent(t *testing.T) {
 	err := sender.Send(ctx, SendInput{Event: EventSignedUp, ContactID: "c-1"})
 	if !errors.Is(err, ErrNotSent) {
 		t.Fatalf("got %v, want ErrNotSent", err)
+	}
+}
+
+func TestContactEmail(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/contacts/c-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "c-1", "email": "person@example.test"})
+		case "/contacts/c-gone":
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"statusCode": 404, "name": "not_found", "message": "person@example.test"})
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	base, _ := url.Parse(srv.URL + "/")
+	sender := NewResendSender("re_test", base, 1000, time.Second)
+	ctx := context.Background()
+	if got, err := sender.ContactEmail(ctx, "c-1"); err != nil || got != "person@example.test" {
+		t.Fatalf("c-1: %q, %v", got, err)
+	}
+	if _, err := sender.ContactEmail(ctx, "c-gone"); !errors.Is(err, ErrContactNotFound) {
+		t.Fatalf("c-gone: %v", err)
+	}
+	_, err := sender.ContactEmail(ctx, "c-broken")
+	if err == nil || errors.Is(err, ErrContactNotFound) || strings.Contains(err.Error(), "@") {
+		t.Fatalf("c-broken: %v", err)
 	}
 }

@@ -13,9 +13,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	k8sconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
 
 	"go.miloapis.com/email-provider-resend/internal/lifecycle"
+	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 )
 
@@ -122,6 +124,15 @@ func setupLive(
 	if err := notificationmiloapiscomv1alpha1.AddToScheme(scheme); err != nil {
 		return fail(err)
 	}
+	if err := iamv1alpha1.AddToScheme(scheme); err != nil {
+		return fail(err)
+	}
+	// Users are read live, one get per lookup, so the address compared is
+	// the User's current one; the role grants get on users and nothing more.
+	users, err := client.New(restConfig, client.Options{Scheme: scheme})
+	if err != nil {
+		return fail(fmt.Errorf("creating the Milo client: %w", err))
+	}
 	contactCache, err := cache.New(restConfig, cache.Options{Scheme: scheme, DefaultTransform: lifecycle.TrimContact})
 	if err != nil {
 		return fail(fmt.Errorf("creating the Contact cache: %w", err))
@@ -162,7 +173,7 @@ func setupLive(
 	return &lifecycle.Processor{
 		Ledger:         &lifecycle.Ledger{Sent: sent, Messages: messages},
 		Sender:         sender,
-		Contacts:       &lifecycle.MiloContacts{Reader: contactCache},
+		Contacts:       &lifecycle.MiloContacts{Reader: contactCache, Users: users, Resend: sender},
 		Metrics:        metrics,
 		LogIDs:         logIDs,
 		RetryAmbiguous: cfg.retryAmbiguous,
