@@ -22,19 +22,42 @@ const (
 	ResendContactAppliedReason = "Applied"
 )
 
+// ResendContactRecordedReason is the reason when the generation was taken
+// from the Update condition of a Contact handled before
+// ResendContactSynced existed.
+const ResendContactRecordedReason = "RecordedFromUpdate"
+
 // appliedGeneration returns the Contact generation this controller last
-// applied to Resend. A Contact from before ResendContactSynced falls back to
-// its Update condition. known is false for a Contact with neither, which has
-// never been created in Resend.
+// applied to Resend. known is false for a Contact without
+// ResendContactSynced.
 func appliedGeneration(contact *notificationmiloapiscomv1alpha1.Contact) (generation int64, known bool) {
 	if synced := meta.FindStatusCondition(contact.Status.Conditions, ResendContactSyncedCondition); synced != nil {
 		return synced.ObservedGeneration, true
 	}
-	if updated := meta.FindStatusCondition(contact.Status.Conditions,
-		notificationmiloapiscomv1alpha1.ContactUpdatedCondition); updated != nil {
-		return updated.ObservedGeneration, true
-	}
 	return 0, false
+}
+
+// recordLegacyGeneration gives a Contact handled before ResendContactSynced
+// existed that condition, at the generation its Update condition shows, and
+// reports whether it did. That generation is the best record there is: if a
+// webhook event already stamped it past what was applied, the change it hid
+// is lost until repaired.
+func recordLegacyGeneration(contact *notificationmiloapiscomv1alpha1.Contact) bool {
+	if meta.FindStatusCondition(contact.Status.Conditions, ResendContactSyncedCondition) != nil {
+		return false
+	}
+	updated := meta.FindStatusCondition(contact.Status.Conditions, notificationmiloapiscomv1alpha1.ContactUpdatedCondition)
+	if updated == nil {
+		return false
+	}
+	meta.SetStatusCondition(&contact.Status.Conditions, metav1.Condition{
+		Type:               ResendContactSyncedCondition,
+		Status:             metav1.ConditionUnknown,
+		Reason:             ResendContactRecordedReason,
+		Message:            "Recorded from the Update condition of a Contact handled before this condition existed",
+		ObservedGeneration: updated.ObservedGeneration,
+	})
+	return true
 }
 
 // markApplied records that the Contact's current generation has been

@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"go.miloapis.com/email-provider-resend/internal/controller"
@@ -185,9 +186,9 @@ func TestContactAppliedChangeIsNotRepeated(t *testing.T) {
 	}
 }
 
-// A Contact from before the fix, in sync, records its generation on its next
-// reconcile without calling Resend; after that a webhook event can no longer
-// hide a change.
+// A Contact from before the fix, in sync, first records its generation from
+// its Update condition, without calling Resend; after that a webhook event
+// can no longer hide a change.
 func TestLegacyContactRecordsItsGenerationThenIsProtected(t *testing.T) {
 	h := newOrderHarness(t, true)
 	h.reconcile()
@@ -206,11 +207,32 @@ func TestLegacyContactRecordsItsGenerationThenIsProtected(t *testing.T) {
 	}
 }
 
-// A Contact from before the fix with a change not yet applied is applied, as
-// before.
+// A Contact from before the fix with a change not yet applied records the
+// generation before trying it. If the apply fails and a webhook event then
+// stamps the Update condition, the retry still applies the change.
+func TestLegacyContactFailedApplyThenWebhookIsRetried(t *testing.T) {
+	h := newOrderHarness(t, true)
+	h.changeAddress()
+	h.reconcile() // records generation 1
+
+	h.provider.GetContactErr = errors.New("resend answered 503")
+	if _, err := h.controller.Reconcile(context.Background(), ctrl.Request{NamespacedName: h.key}); err == nil {
+		t.Fatal("want the apply to fail")
+	}
+	h.webhookEvent(resend.ContactUpdated)
+	h.provider.GetContactErr = nil
+	h.reconcile()
+	if h.contact().Status.ProviderID != orderNewID {
+		t.Fatal("the failed change was hidden by the webhook event")
+	}
+}
+
+// A Contact from before the fix with a change not yet applied gets it
+// applied, as before.
 func TestLegacyContactWithPendingChangeIsApplied(t *testing.T) {
 	h := newOrderHarness(t, true)
 	h.changeAddress()
+	h.reconcile()
 	h.reconcile()
 	if h.contact().Status.ProviderID != orderNewID {
 		t.Fatal("the pending change was not applied")

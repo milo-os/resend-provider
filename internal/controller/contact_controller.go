@@ -227,6 +227,21 @@ func (r *ContactController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	oldStatus := contact.Status.DeepCopy()
 	original := contact.DeepCopy()
 	resendReadyCond := meta.FindStatusCondition(contact.Status.Conditions, ResendContactReadyCondition)
+	// A Contact from before ResendContactSynced first records the generation
+	// its Update condition shows, before anything else, so a webhook event
+	// from now on can't move that record. The next reconcile applies any
+	// change from there.
+	if recordLegacyGeneration(contact) {
+		if err := r.Client.Status().Patch(ctx, contact,
+			client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}),
+			client.FieldOwner("contact-controller")); err != nil {
+			if errors.IsConflict(err) {
+				return ctrl.Result{Requeue: true}, nil
+			}
+			return ctrl.Result{}, fmt.Errorf("failed to record the applied generation: %w", err)
+		}
+		return ctrl.Result{Requeue: true}, nil
+	}
 	applied, known := appliedGeneration(contact)
 
 	switch {
@@ -309,14 +324,6 @@ func (r *ContactController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				return ctrl.Result{}, fmt.Errorf("failed to update ContactGroupMembership status: %w", err)
 			}
 		}
-	}
-
-	// A Contact from before ResendContactSynced, whose Update condition
-	// shows its generation handled, records that generation, so later
-	// webhook events no longer decide what this controller applies.
-	if known && applied == contact.GetGeneration() &&
-		meta.FindStatusCondition(contact.Status.Conditions, ResendContactSyncedCondition) == nil {
-		markApplied(contact)
 	}
 
 	r.verifyContactReadyCondition(contact)

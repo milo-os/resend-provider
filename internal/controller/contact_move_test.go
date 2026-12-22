@@ -62,6 +62,7 @@ func newMoveHarness(t *testing.T) *moveHarness {
 		Type: notificationv1.ContactUpdatedCondition, Status: metav1.ConditionTrue,
 		Reason: notificationv1.ContactUpdatedReason, ObservedGeneration: 1,
 	})
+	markApplied(contact)
 	meta.SetStatusCondition(&contact.Status.Conditions, metav1.Condition{
 		Type: ResendContactReadyCondition, Status: metav1.ConditionTrue, Reason: ResendContactCreatedReason,
 	})
