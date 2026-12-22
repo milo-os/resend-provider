@@ -49,11 +49,13 @@ func contactEmailHash(contact *notificationmiloapiscomv1alpha1.Contact) string {
 }
 
 // TrimContact is a cache transform that keeps only what lookups need. It
-// drops managed fields and names, and replaces the email address by its
+// drops managed fields, annotations (kubectl's last-applied-configuration
+// holds the whole spec) and names, and replaces the email address by its
 // hash, so the intake's memory holds no address.
 func TrimContact(obj any) (any, error) {
 	if contact, ok := obj.(*notificationmiloapiscomv1alpha1.Contact); ok {
 		contact.ManagedFields = nil
+		contact.Annotations = nil
 		if contact.Spec.Email != "" {
 			contact.Spec.Email = contactEmailHash(contact)
 		}
@@ -82,6 +84,10 @@ type MiloContacts struct {
 	// User's current one before anything is sent to it.
 	Resend ResendContacts
 }
+
+// ErrResendRead marks a lookup that failed reading the Resend contact rather
+// than Milo.
+var ErrResendRead = errors.New("reading the Resend contact")
 
 // ResendContacts reads Resend contacts.
 type ResendContacts interface {
@@ -140,7 +146,10 @@ func (m *MiloContacts) Lookup(ctx context.Context, userID string) (string, bool,
 			return "", false, nil
 		}
 		if err != nil {
-			return "", false, err
+			if errors.Is(err, ErrRateLimited) {
+				return "", false, err
+			}
+			return "", false, fmt.Errorf("%w: %w", ErrResendRead, err)
 		}
 		// Resend may store an address in another case.
 		if !strings.EqualFold(address, user.Spec.Email) {

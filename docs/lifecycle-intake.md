@@ -80,8 +80,18 @@ contact webhook stamps it with the current generation when it confirms an
 earlier update. The Contact cache can lag the API server by its watch delay;
 since the User and the Resend contact are read live and must match, a
 lagging cache can only cause a retry. The worst case is an address change
-that completes in the moment between that read and the send, which sends
-that one event to the address the person had a second earlier. The cache holds a hash of each Contact's address,
+that completes between that read and the send, a window of the limiter wait
+(up to `--resend-max-wait`, 5 seconds) and the send: that one event goes to
+the person's previous address, or, if the move already deleted that Resend
+contact, Resend refuses it and it is counted as rejected and lost.
+
+The intake's check depends on the Contact controller moving the Resend
+contact after an address change. The contact webhook can stamp the Update
+condition with the new generation before the controller has reconciled it,
+and the controller then never moves the Resend contact; the intake refuses
+to send, so nothing goes to the old address, but every event for that person
+is retried and then given up. This is existing webhook behaviour, to fix in
+a follow-up. The cache holds a hash of each Contact's address,
 never the address. At startup the intake
 creates any of these event definitions Resend lacks. It never changes or
 deletes one, and counts any whose schema differs as drift.
@@ -118,7 +128,9 @@ The clock starts at the intake's first retry answer, so a call RudderStack
 received long ago, such as after a backlog, still gets its attempts. A claim
 in flight is never given up; if it is never sent, it is counted once, as a
 stale claim. With the ledger down, a call is aged from its `receivedAt`
-instead, and a later copy could be counted again; a call with neither is
+instead, and a later copy could be counted again. So with the ledger down
+during a RudderStack backlog, a call received more than `--give-up-after`
+ago gets a 200 and is counted lost without ever being tried; a call with neither is
 retried as before and counted in `retries_untracked_total`. Attempts that
 don't reach the processor don't start the clock: those made while the
 intake is down, answered by the request limiter's 429, or deferred by the
@@ -277,7 +289,10 @@ buckets exist, the Contact cache has synced and the event definitions exist.
 
 14. **Rate share:** `RESEND_REQUESTS_PER_SECOND` (default 2, at most 5) is
     the intake's share of Resend's 10 requests per second team limit, which
-    transactional email shares.
+    transactional email shares. Each send takes two requests from it, a read
+    of the Resend contact and the event, so the default sends about one
+    event a second, over 80,000 a day, against production's under 25,000
+    events a month.
 
 Then set `DRY_RUN` to `"false"`.
 

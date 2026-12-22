@@ -2,7 +2,9 @@ package lifecycle
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -204,5 +206,43 @@ func TestGiveUp_ClaimInFlightPastTheWindowIsNotGivenUp(t *testing.T) {
 	}
 	if h.misses(OutcomeGaveUp) != 0 {
 		t.Fatal("a claim in flight was given up")
+	}
+}
+
+// erroringLookup fails every lookup with err.
+type erroringLookup struct{ err error }
+
+func (e erroringLookup) Lookup(context.Context, string) (string, bool, error) {
+	return "", false, e.err
+}
+
+// A rate limited read of the Resend contact is a 429: retried, and never
+// given up, however long it lasts.
+func TestGiveUp_RateLimitedContactReadIsNeverGivenUp(t *testing.T) {
+	h := newGiveUpHarness(t)
+	h.processor.Contacts = erroringLookup{err: fmt.Errorf("%w: the share is used up", ErrRateLimited)}
+	call := signedUpCall("m-1")
+	for range 2 {
+		if got := h.process(t, call); got != OutcomeRateLimited || got.HTTPStatus() != http.StatusTooManyRequests {
+			t.Fatalf("got %s", got)
+		}
+		h.now = h.now.Add(3 * time.Hour)
+	}
+	if h.misses(OutcomeGaveUp) != 0 {
+		t.Fatal("a rate limited read was given up")
+	}
+}
+
+// A failed Resend read is logged as one, with Resend's status and name only.
+func TestProcess_ResendReadFailureIsLoggedSafely(t *testing.T) {
+	h := newHarness(t)
+	h.processor.Contacts = erroringLookup{err: fmt.Errorf("%w: %w", ErrResendRead,
+		&statusError{Status: http.StatusForbidden, Name: "restricted_api_key"})}
+	if got := h.process(t, signedUpCall("m-1")); got != OutcomeLookupError {
+		t.Fatalf("got %s", got)
+	}
+	logs := h.logs.String()
+	if !strings.Contains(logs, `"source"="resend"`) || !strings.Contains(logs, "403 restricted_api_key") {
+		t.Fatalf("the Resend failure is not logged with its source and status:\n%s", logs)
 	}
 }

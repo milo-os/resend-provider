@@ -306,9 +306,13 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 
 	contactID, found, err := p.Contacts.Lookup(ctx, call.UserID)
 	if err != nil {
-		// The error can quote object names, which hold user IDs, so only
-		// its Kubernetes reason is logged.
-		log.Info("Failed to look up the person's Contact", "reason", string(apierrors.ReasonForError(err)))
+		if errors.Is(err, ErrRateLimited) {
+			// The Resend contact read hit the limit: a 429, never given up.
+			log.Info("Resend rate limit reached reading the contact; asking RudderStack to retry")
+			return OutcomeRateLimited
+		}
+		log.Info("Failed to look up the person's Contact", "source", lookupErrorSource(err),
+			"reason", lookupErrorReason(err))
 		return OutcomeLookupError
 	}
 	if !found {
@@ -397,6 +401,28 @@ func (p *Processor) release(ctx context.Context, log logr.Logger, claim Claim) {
 		log.Error(err, "Failed to release a claim after a failed send")
 		p.Metrics.Misses.WithLabelValues(missReleaseFailed).Inc()
 	}
+}
+
+// lookupErrorSource says which read failed. Neither the source nor the
+// reason quotes a name or an address.
+func lookupErrorSource(err error) string {
+	if errors.Is(err, ErrResendRead) {
+		return "resend"
+	}
+	return "milo"
+}
+
+// lookupErrorReason is a safe reason for a lookup error: Resend's status and
+// error name, or the Kubernetes reason, which carry no address or name.
+func lookupErrorReason(err error) string {
+	var status *statusError
+	if errors.As(err, &status) {
+		return status.Error()
+	}
+	if errors.Is(err, ErrResendRead) {
+		return "request failed"
+	}
+	return string(apierrors.ReasonForError(err))
 }
 
 func (p *Processor) recordMessage(ctx context.Context, log logr.Logger, call Call) {

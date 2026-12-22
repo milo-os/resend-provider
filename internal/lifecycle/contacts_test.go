@@ -76,11 +76,21 @@ func expectLookup(t *testing.T, lookup *MiloContacts, wantID string, wantFound b
 func TestLookup_IgnoresStrayContactsNamingTheUser(t *testing.T) {
 	lookup := newLookup(t,
 		miloUser(personAddress),
-		milocontact("aaa-first-namespace", "stray", strayAddress, "resend-stray"),
+		milocontact("bbb-other", "stray", strayAddress, "resend-stray"),
 		milocontact("milo-system", "another", "other@example.test", "resend-other"),
 		milocontact("milo-system", "user-person", personAddress, "resend-person"),
 	)
 	expectLookup(t, lookup, "resend-person", true)
+}
+
+// The case from the review: a Contact in a namespace that sorts first, aaa,
+// names someone's User with another address. It is never used, whether or
+// not the User's own Contact exists.
+func TestLookup_EarlySortingStrayIsNeverUsed(t *testing.T) {
+	stray := milocontact("aaa", "contact", strayAddress, "resend-stray")
+	expectLookup(t, newLookup(t, miloUser(personAddress), stray.DeepCopy(),
+		milocontact("milo-system", "user-person", personAddress, "resend-person")), "resend-person", true)
+	expectLookup(t, newLookup(t, miloUser(personAddress), stray.DeepCopy()), "", false)
 }
 
 // Only stray Contacts: no match behaves like no Contact.
@@ -182,10 +192,13 @@ func TestTrimContact(t *testing.T) {
 	contact := milocontact("milo-system", "user-person", personAddress, "r")
 	contact.Spec.GivenName, contact.Spec.FamilyName = "Given", "Family"
 	contact.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "m"}}
+	contact.Annotations = map[string]string{
+		"kubectl.kubernetes.io/last-applied-configuration": `{"spec":{"email":"` + personAddress + `"}}`,
+	}
 	out, err := TrimContact(contact)
 	trimmed := out.(*notificationmiloapiscomv1alpha1.Contact)
 	if err != nil || strings.Contains(trimmed.Spec.Email, "@") || trimmed.Spec.GivenName != "" ||
-		trimmed.Spec.FamilyName != "" || trimmed.ManagedFields != nil {
+		trimmed.Spec.FamilyName != "" || trimmed.ManagedFields != nil || trimmed.Annotations != nil {
 		t.Fatalf("unexpected trimmed contact %+v", trimmed.Spec)
 	}
 	if contactEmailHash(trimmed) != emailHash(personAddress) {
@@ -230,6 +243,7 @@ func TestLookup_ResendContactMustHoldTheUsersAddress(t *testing.T) {
 		"stored in lowercase": {fakeResendContacts{addresses: map[string]string{"resend-1": strings.ToLower(newAddress)}}, true, false},
 		"gone from Resend":    {fakeResendContacts{addresses: map[string]string{}}, false, false},
 		"Resend unreachable":  {fakeResendContacts{err: errors.New("resend request failed")}, false, true},
+		"rate limited":        {fakeResendContacts{err: ErrRateLimited}, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			lookup := newLookup(t, miloUser(newAddress), contact.DeepCopy())
