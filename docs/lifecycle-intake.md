@@ -91,7 +91,9 @@ condition with the new generation before the controller has reconciled it,
 and the controller then never moves the Resend contact; the intake refuses
 to send, so nothing goes to the old address, but every event for that person
 is retried and then given up. This is existing webhook behaviour, to fix in
-a follow-up. The cache holds a hash of each Contact's address,
+a follow-up.
+
+The cache holds a hash of each Contact's address,
 never the address. At startup the intake
 creates any of these event definitions Resend lacks. It never changes or
 deletes one, and counts any whose schema differs as drift.
@@ -128,10 +130,11 @@ The clock starts at the intake's first retry answer, so a call RudderStack
 received long ago, such as after a backlog, still gets its attempts. A claim
 in flight is never given up; if it is never sent, it is counted once, as a
 stale claim. With the ledger down, a call is aged from its `receivedAt`
-instead, and a later copy could be counted again. So with the ledger down
-during a RudderStack backlog, a call received more than `--give-up-after`
-ago gets a 200 and is counted lost without ever being tried; a call with neither is
-retried as before and counted in `retries_untracked_total`. Attempts that
+instead, and a later copy could be counted again; a call with neither a
+ledger record nor a `receivedAt` is retried as before and counted in
+`retries_untracked_total`. So with the ledger down during a RudderStack
+backlog, a call received more than `--give-up-after` ago gets a 200 and is
+counted lost without ever being tried. Attempts that
 don't reach the processor don't start the clock: those made while the
 intake is down, answered by the request limiter's 429, or deferred by the
 body budget. RudderStack keeps retrying the 429s, but a long outage can let

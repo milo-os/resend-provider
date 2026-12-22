@@ -3,8 +3,12 @@ package lifecycle
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
@@ -83,8 +87,8 @@ func TestLookup_IgnoresStrayContactsNamingTheUser(t *testing.T) {
 	expectLookup(t, lookup, "resend-person", true)
 }
 
-// The case from the review: a Contact in a namespace that sorts first, aaa,
-// names someone's User with another address. It is never used, whether or
+// A Contact in a namespace that sorts first, aaa, names someone's User with
+// another address. It is never used, whether or
 // not the User's own Contact exists.
 func TestLookup_EarlySortingStrayIsNeverUsed(t *testing.T) {
 	stray := milocontact("aaa", "contact", strayAddress, "resend-stray")
@@ -252,6 +256,37 @@ func TestLookup_ResendContactMustHoldTheUsersAddress(t *testing.T) {
 			if found != tc.wantFound || (err != nil) != tc.wantErr || (found && id != "resend-1") {
 				t.Fatalf("got %q, %v, %v", id, found, err)
 			}
+			// A rate limit must stay recognisable, so it is answered 429 and
+			// never given up.
+			if errors.Is(tc.resend.err, ErrRateLimited) && !errors.Is(err, ErrRateLimited) {
+				t.Fatalf("the rate limit was lost from %v", err)
+			}
 		})
+	}
+}
+
+// A restricted key's 403 on the Resend contact read is logged with its
+// status and name, through the real sender.
+func TestProcess_ResendReadRefusalIsLoggedWithStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"statusCode":403,"name":"restricted_api_key","message":"` + personAddress + `"}`))
+	}))
+	t.Cleanup(srv.Close)
+	base, _ := url.Parse(srv.URL + "/")
+	lookup := newLookup(t, miloUser(personAddress),
+		milocontact("milo-system", "user-person", personAddress, "resend-1"))
+	lookup.Resend = NewResendSender("re_test", base, 1000, time.Second)
+
+	h := newHarness(t)
+	h.processor.Contacts = lookup
+	call := Call{Type: "track", Event: "Signed Up", UserID: testUser, MessageID: "m-1"}
+	if got := h.process(t, call); got != OutcomeLookupError {
+		t.Fatalf("got %s", got)
+	}
+	logs := h.logs.String()
+	if !strings.Contains(logs, `"source"="resend"`) || !strings.Contains(logs, "403 restricted_api_key") ||
+		strings.Contains(logs, personAddress) {
+		t.Fatalf("want the source and status, and no address, in:\n%s", logs)
 	}
 }

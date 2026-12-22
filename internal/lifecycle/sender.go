@@ -142,17 +142,17 @@ func classify(err error) error {
 		switch {
 		case status.Status == http.StatusConflict && status.Name == nameConcurrentIdempotent:
 			// The first request with this key is still running.
-			return fmt.Errorf("%w: %s", ErrRateLimited, status)
+			return fmt.Errorf("%w: %w", ErrRateLimited, status)
 		case status.Status == http.StatusConflict && status.Name == nameInvalidIdempotent:
 			// The key was used before, so the first request was accepted.
-			return fmt.Errorf("%w: %s", ErrAlreadyAccepted, status)
+			return fmt.Errorf("%w: %w", ErrAlreadyAccepted, status)
 		case status.Status == http.StatusUnauthorized, status.Status == http.StatusForbidden,
 			status.Status == http.StatusRequestTimeout, status.Status == http.StatusTooEarly:
 			// A key or timing problem: Resend did nothing, and a retry can
 			// succeed once it's fixed.
-			return fmt.Errorf("%w: %s", ErrNotSent, status)
+			return fmt.Errorf("%w: %w", ErrNotSent, status)
 		case status.Status >= 400 && status.Status < 500:
-			return fmt.Errorf("%w: %s", ErrRejected, status)
+			return fmt.Errorf("%w: %w", ErrRejected, status)
 		default:
 			return status
 		}
