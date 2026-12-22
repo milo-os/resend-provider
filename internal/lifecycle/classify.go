@@ -7,14 +7,22 @@ import (
 	"fmt"
 )
 
-// Call is the part of a RudderStack call the intake reads. Traits,
-// properties and context are not decoded, so they can't reach a log.
+// Call is the part of a RudderStack call the intake reads. Traits and
+// properties are not decoded, and of the context only the organization, so
+// none of them can reach a log.
 type Call struct {
-	Type        string `json:"type"`
-	Event       string `json:"event"`
-	UserID      string `json:"userId"`
-	AnonymousID string `json:"anonymousId"`
-	MessageID   string `json:"messageId"`
+	Type        string      `json:"type"`
+	Event       string      `json:"event"`
+	UserID      string      `json:"userId"`
+	AnonymousID string      `json:"anonymousId"`
+	MessageID   string      `json:"messageId"`
+	Context     CallContext `json:"context"`
+}
+
+// CallContext is the part of a call's context the intake reads.
+type CallContext struct {
+	// GroupID is the organization an organization-scoped call is about.
+	GroupID string `json:"groupId"`
 }
 
 // Results of classifying a call.
@@ -35,21 +43,31 @@ const (
 	EventOrgMemberAdded  = "org.member_added"
 )
 
-// eventMap maps RudderStack track events to the Resend events they become.
-var eventMap = map[string]string{
-	"Signed Up":         EventSignedUp,
-	"datumctl Used":     EventAgentConnected,
-	"MCP Used":          EventAgentConnected,
-	"Domain Added":      EventResourceCreated,
-	"Proxy Added":       EventResourceCreated,
-	"Workload Deployed": EventResourceCreated,
-	"Tunnel Added":      EventResourceCreated,
-	"Contributor Added": EventOrgMemberAdded,
+// trackMapping is what one RudderStack track event becomes.
+type trackMapping struct {
+	event string
+	// via and kind fill the agent.connected and resource.created payloads.
+	via, kind string
 }
+
+// tracks maps RudderStack track events to the Resend events they become.
+var tracks = map[string]trackMapping{
+	"Signed Up":         {event: EventSignedUp},
+	"datumctl Used":     {event: EventAgentConnected, via: "datumctl"},
+	"MCP Used":          {event: EventAgentConnected, via: "mcp"},
+	"Domain Added":      {event: EventResourceCreated, kind: "domain"},
+	"Proxy Added":       {event: EventResourceCreated, kind: "proxy"},
+	"Workload Deployed": {event: EventResourceCreated, kind: "workload"},
+	"Tunnel Added":      {event: EventResourceCreated, kind: "tunnel"},
+	"Contributor Added": {event: EventOrgMemberAdded},
+}
+
+// callTrack is the type of RudderStack's track calls.
+const callTrack = "track"
 
 // callTypes bounds the type label on metrics.
 var callTypes = map[string]bool{
-	"track": true, "identify": true, "group": true, "page": true, "screen": true, "alias": true,
+	callTrack: true, "identify": true, "group": true, "page": true, "screen": true, "alias": true,
 }
 
 // Classification is what the intake would do with a call.
@@ -71,10 +89,10 @@ func Classify(call Call) Classification {
 	if !callTypes[c.Type] {
 		c.Type = "other"
 	}
-	if call.Type != "track" {
+	if call.Type != callTrack {
 		return c
 	}
-	event, ok := eventMap[call.Event]
+	mapping, ok := tracks[call.Event]
 	if !ok {
 		return c
 	}
@@ -83,7 +101,7 @@ func Classify(call Call) Classification {
 		return c
 	}
 	c.Result = ResultMapped
-	c.Event = event
+	c.Event = mapping.event
 	return c
 }
 
