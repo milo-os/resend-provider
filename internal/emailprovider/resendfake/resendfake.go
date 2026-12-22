@@ -147,7 +147,8 @@ func (f *Resend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		for k, v := range c.Properties {
 			props[k] = v
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"id": c.ID, "email": c.Email, "unsubscribed": c.Unsubscribed, "properties": props})
+		writeJSON(w, http.StatusOK, map[string]any{"id": c.ID, "email": c.Email, "first_name": c.First,
+			"last_name": c.Last, "unsubscribed": c.Unsubscribed, "properties": props})
 	case "create":
 		var body struct {
 			Email        string            `json:"email"`
