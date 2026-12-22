@@ -227,7 +227,7 @@ func (r *ContactController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	oldStatus := contact.Status.DeepCopy()
 	original := contact.DeepCopy()
 	resendReadyCond := meta.FindStatusCondition(contact.Status.Conditions, ResendContactReadyCondition)
-	updatedCond := meta.FindStatusCondition(contact.Status.Conditions, notificationmiloapiscomv1alpha1.ContactUpdatedCondition)
+	applied, known := appliedGeneration(contact)
 
 	switch {
 	// First creation – condition not present yet
@@ -259,9 +259,10 @@ func (r *ContactController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			LastTransitionTime: metav1.Now(),
 			ObservedGeneration: contact.GetGeneration(),
 		})
+		markApplied(contact)
 
-	// Update – generation changed since we last processed the object
-	case updatedCond != nil && updatedCond.ObservedGeneration != contact.GetGeneration():
+	// Update – generation changed since this controller last applied it
+	case known && applied != contact.GetGeneration():
 		log.Info("Contact updated")
 
 		providerID, err := r.moveContact(ctx, contact, original)
@@ -270,6 +271,8 @@ func (r *ContactController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, fmt.Errorf("failed to update Contact on email provider: %w", err)
 		}
 		contact.Status.ProviderID = providerID
+
+		markApplied(contact)
 
 		// Update condition
 		meta.SetStatusCondition(&contact.Status.Conditions, metav1.Condition{
@@ -306,6 +309,14 @@ func (r *ContactController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				return ctrl.Result{}, fmt.Errorf("failed to update ContactGroupMembership status: %w", err)
 			}
 		}
+	}
+
+	// A Contact from before ResendContactSynced, whose Update condition
+	// shows its generation handled, records that generation, so later
+	// webhook events no longer decide what this controller applies.
+	if known && applied == contact.GetGeneration() &&
+		meta.FindStatusCondition(contact.Status.Conditions, ResendContactSyncedCondition) == nil {
+		markApplied(contact)
 	}
 
 	r.verifyContactReadyCondition(contact)
