@@ -63,6 +63,10 @@ const DefaultApplyTimeout = 2 * time.Minute
 // ResendContactSynced, or be failing to reach Resend.
 var ErrNotApplied = errors.New("the Contact controller did not apply a marked Contact in time")
 
+// ErrMarkedReadFailed is returned when a marked Contact couldn't be read up
+// to the deadline, so whether the controller applied it is unknown.
+var ErrMarkedReadFailed = errors.New("a marked Contact could not be read")
+
 // ContactSyncResult counts what ContactSync found. It holds no names or
 // addresses.
 type ContactSyncResult struct {
@@ -259,6 +263,9 @@ func waitApplied(ctx context.Context, opts ContactSyncOptions, key types.Namespa
 		interval = 2 * time.Second
 	}
 	deadline := time.Now().Add(timeout)
+	// readErr is the last failed read, cleared by a read that succeeds, so
+	// a read failing until the deadline isn't blamed on the controller.
+	var readErr error
 	for {
 		contact := &notificationmiloapiscomv1alpha1.Contact{}
 		err := opts.Client.Get(ctx, key, contact)
@@ -266,6 +273,7 @@ func waitApplied(ctx context.Context, opts ContactSyncOptions, key types.Namespa
 		case apierrors.IsNotFound(err):
 			return false, nil
 		case err == nil:
+			readErr = nil
 			synced := meta.FindStatusCondition(contact.Status.Conditions, controller.ResendContactSyncedCondition)
 			if synced != nil && synced.Reason != ResendContactResyncRequestedReason &&
 				synced.ObservedGeneration == contact.Generation {
@@ -273,8 +281,16 @@ func waitApplied(ctx context.Context, opts ContactSyncOptions, key types.Namespa
 			}
 		case ctx.Err() != nil:
 			return false, ctx.Err()
+		default:
+			readErr = err
 		}
 		if time.Now().After(deadline) {
+			if readErr != nil {
+				// The class only: a message can carry an address.
+				return false, fmt.Errorf("%w: waited %s; the last read failed with reason %q (%T); "+
+					"one Contact is left marked, and a rerun waits for it first",
+					ErrMarkedReadFailed, timeout, apierrors.ReasonForError(readErr), readErr)
+			}
 			return false, fmt.Errorf("%w: waited %s; one Contact is left marked, and a rerun waits for it first",
 				ErrNotApplied, timeout)
 		}

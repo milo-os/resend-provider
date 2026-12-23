@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr/funcr"
 	"golang.org/x/time/rate"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -19,6 +21,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	finalizerpkg "sigs.k8s.io/controller-runtime/pkg/finalizer"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -386,6 +389,81 @@ func TestContactSync_DeletedWhileMarkedIsNotApplied(t *testing.T) {
 	}
 	if got.Marked != 3 || got.Applied != 0 {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+// failingMarkedReads makes a client whose reads of a marked Contact fail
+// while fail returns true, as when the API server is unavailable.
+func (h *syncHarness) failingMarkedReads(fail func() bool) client.Client {
+	return interceptor.NewClient(h.client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+			opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if contact, ok := obj.(*notificationmiloapiscomv1alpha1.Contact); ok && isMarked(contact) && fail() {
+				return apierrors.NewServiceUnavailable("unavailable for in-sync@example.test")
+			}
+			return nil
+		},
+	})
+}
+
+// A marked Contact that can't be read up to the deadline is reported as a
+// failed read, by class only, not blamed on the controller.
+func TestContactSync_FailingReadIsNotBlamedOnTheController(t *testing.T) {
+	h := newSyncHarness(t)
+	opts := h.options(true)
+	opts.ApplyTimeout = 50 * time.Millisecond
+	opts.Client = h.failingMarkedReads(func() bool { return true })
+	_, err := ContactSync(h.ctx, opts)
+	if !errors.Is(err, ErrMarkedReadFailed) || errors.Is(err, ErrNotApplied) {
+		t.Fatalf("got %v, want ErrMarkedReadFailed", err)
+	}
+	if !strings.Contains(err.Error(), string(metav1.StatusReasonServiceUnavailable)) || strings.Contains(err.Error(), "@") {
+		t.Fatalf("want the reason and no address, got %v", err)
+	}
+}
+
+// Reads of a marked Contact that fail and then recover don't stop the run.
+func TestContactSync_RecoveredReadPasses(t *testing.T) {
+	h := newSyncHarness(t)
+	var mu sync.Mutex
+	failures := 3
+	opts := h.options(true)
+	opts.Client = h.failingMarkedReads(func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		failures--
+		return failures >= 0
+	})
+	stop := h.startController(t)
+	got, err := ContactSync(h.ctx, opts)
+	stop()
+	if err != nil {
+		t.Fatalf("ContactSync: %v", err)
+	}
+	if got.Marked != 3 || got.Applied != 3 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// A read that fails and then recovers, for a Contact the controller never
+// applies, is blamed on the controller, not the read.
+func TestContactSync_RecoveredReadOfUnappliedContactIsNotApplied(t *testing.T) {
+	h := newSyncHarness(t)
+	var mu sync.Mutex
+	failures := 2
+	opts := h.options(true)
+	opts.ApplyTimeout = 100 * time.Millisecond
+	opts.Client = h.failingMarkedReads(func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		failures--
+		return failures >= 0
+	})
+	if _, err := ContactSync(h.ctx, opts); !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("got %v, want ErrNotApplied", err)
 	}
 }
 
