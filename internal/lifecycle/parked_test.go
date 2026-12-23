@@ -14,6 +14,7 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // signUpKey is the ledger key of userID's sign-up.
@@ -458,6 +459,142 @@ func TestParked_UnclearSendIsNotRetried(t *testing.T) {
 	if h.resend.count() != 0 || h.misses(OutcomeAmbiguous) != 1 {
 		t.Fatalf("%d sends, %v ambiguous; want 0 and 1", h.resend.count(), h.misses(OutcomeAmbiguous))
 	}
+}
+
+// failingReady fails to list the people who are ready.
+type failingReady struct{}
+
+func (failingReady) ReadyUsers(context.Context) ([]string, error) {
+	return nil, errors.New("listing contacts: unavailable")
+}
+
+// failingStream can't purge, as without the permission to.
+type failingStream struct{ jetstream.Stream }
+
+func (failingStream) Purge(context.Context, ...jetstream.StreamPurgeOpt) error {
+	return errors.New("no permission")
+}
+
+// failingKV can't create a key.
+type failingKV struct{ jetstream.KeyValue }
+
+func (failingKV) Create(context.Context, string, []byte, ...jetstream.KVCreateOpt) (uint64, error) {
+	return 0, errors.New("no responders")
+}
+
+// The last sweep's time stands still while anything a sweep needs is failing,
+// so the alert on its age fires, and moves again once it works.
+func TestParked_LastSweepMovesOnlyOnSuccess(t *testing.T) {
+	resendAnswers := func(status int) func(*harness) {
+		return func(h *harness) {
+			h.resend.mu.Lock()
+			defer h.resend.mu.Unlock()
+			h.resend.statuses = []int{status}
+		}
+	}
+	for name, fail := range map[string]func(*harness){
+		"listing ready people": func(h *harness) { h.processor.ReadyUsers = failingReady{} },
+		"looking a person up": func(h *harness) {
+			h.processor.Contacts = erroringLookup{err: errors.New("reading the user: unavailable")}
+		},
+		"Resend refuses the key":  resendAnswers(http.StatusUnauthorized),
+		"Resend's rate limit":     resendAnswers(http.StatusTooManyRequests),
+		"claiming in the ledger":  func(h *harness) { h.processor.Ledger.Sent = failingKV{h.processor.Ledger.Sent} },
+		"removing the sent entry": func(h *harness) { h.processor.Parked.stream = failingStream{h.processor.Parked.stream} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newParkedHarness(t)
+			lastSweep := func() float64 { return testutil.ToFloat64(h.metrics.ParkedLastSweep) }
+			// Nobody is ready, and nothing fails.
+			h.sweep()
+			before := float64(h.now.Unix())
+			if lastSweep() != before {
+				t.Fatalf("a sweep that worked left the time at %v, want %v", lastSweep(), before)
+			}
+
+			h.approve(contacts{userID: "contact-1"})
+			sent, stream := h.processor.Ledger.Sent, h.processor.Parked.stream
+			fail(h)
+			h.now = h.now.Add(time.Minute)
+			h.sweep()
+			if lastSweep() != before {
+				t.Fatalf("a failed sweep moved the time to %v, want %v", lastSweep(), before)
+			}
+			h.expectParked(t, 1)
+
+			h.approve(contacts{userID: "contact-1"})
+			h.processor.Ledger.Sent, h.processor.Parked.stream = sent, stream
+			h.now = h.now.Add(time.Minute)
+			h.sweep()
+			if want := float64(h.now.Unix()); lastSweep() != want {
+				t.Fatalf("once it worked, the time is %v, want %v", lastSweep(), want)
+			}
+			h.expectParked(t, 0)
+			if h.resend.count() != 1 {
+				t.Fatalf("sent %d times, want 1", h.resend.count())
+			}
+		})
+	}
+}
+
+// A failure while expiring holds the last sweep's time too.
+func TestParked_LastSweepHeldByAFailedExpiry(t *testing.T) {
+	h := newParkedHarness(t)
+	h.now = h.now.Add(ParkedFor)
+	h.processor.Parked.stream = failingStream{h.processor.Parked.stream}
+	h.sweep()
+	if got := testutil.ToFloat64(h.metrics.ParkedLastSweep); got != 0 {
+		t.Fatalf("a failed expiry moved the time to %v", got)
+	}
+	if h.misses(missParkedExpired) != 1 {
+		t.Fatal("the expiry was not counted")
+	}
+}
+
+// A sweep that runs out of time with sends left has worked: a large backlog
+// must not raise the alert.
+func TestParked_LastSweepMovesWhenOutOfTime(t *testing.T) {
+	h := newParkedHarness(t)
+	h.approve(contacts{userID: "contact-1"})
+	h.processor.Now = func() time.Time {
+		h.now = h.now.Add(parkedSendBudget)
+		return h.now
+	}
+	h.sweep()
+	h.expectParked(t, 1)
+	if got := testutil.ToFloat64(h.metrics.ParkedLastSweep); got != float64(h.now.Unix()) {
+		t.Fatalf("the time is %v, want %v", got, h.now.Unix())
+	}
+}
+
+// staleMilo fails every live list, as an unreachable Milo does while the
+// cache keeps answering.
+type staleMilo struct{ client.Reader }
+
+func (staleMilo) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return errors.New("connection refused")
+}
+
+// The Contact cache hides a failing Milo, so the live check must hold the last
+// sweep's time.
+func TestParked_LastSweepHeldWhileTheCacheIsStale(t *testing.T) {
+	h, lookup := newLimitHarness(t, "", miloUser(personAddress))
+	h.processor.ReadyUsers = lookup
+	if got := h.process(t, personCall); got != OutcomeParked {
+		t.Fatalf("got %s, want parked", got)
+	}
+	h.sweep()
+	before := testutil.ToFloat64(h.metrics.ParkedLastSweep)
+	if before != float64(h.now.Unix()) {
+		t.Fatalf("a sweep that worked left the time at %v", before)
+	}
+	lookup.Users = staleMilo{lookup.Users}
+	h.now = h.now.Add(time.Minute)
+	h.sweep()
+	if got := testutil.ToFloat64(h.metrics.ParkedLastSweep); got != before {
+		t.Fatalf("the time moved to %v with Milo unreachable", got)
+	}
+	h.expectParked(t, 1)
 }
 
 func TestParked_DryRunWritesNothing(t *testing.T) {

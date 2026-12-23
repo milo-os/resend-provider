@@ -200,6 +200,14 @@ Besides the misses, alert on:
   only where `DRY_RUN` is `false`, since a dry run never sweeps and reports 0;
 - the bucket's stream, `KV_lifecycle-parked`, passing 80% of its bytes.
 
+The last sweep's time starts when the intake does and moves only when a sweep
+fully succeeds. It stands still when a sweep can't list the parked calls or
+Milo's Contacts, read a User or a Resend contact, send, use the ledger or
+remove an entry, because events may then be waiting unseen. Each sweep
+with parked calls lists one Contact live, since the cache hides a failing Milo.
+One person whose reads keep failing also holds the time back, until they are
+sent or their entry expires.
+
 Restoring `lifecycle-sent` from a backup older than `lifecycle-parked` can
 send an event twice, because an entry can outlive the record that it was
 sent. Restore the two together, or purge the parked entries.

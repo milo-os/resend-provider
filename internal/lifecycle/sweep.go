@@ -37,8 +37,8 @@ type ReadyUsers interface {
 // ends. A send already under way is finished first.
 func (p *Processor) RunParked(ctx context.Context, log logr.Logger) {
 	started := p.now()
-	// Until the first sweep, count from the start, so an alert on the last
-	// sweep's age also covers a sweep that never succeeds.
+	// Until a sweep succeeds, count from the start, so an alert on the last
+	// sweep's age also covers sweeps that never do.
 	p.Metrics.ParkedLastSweep.Set(float64(started.Unix()))
 	ticker := time.NewTicker(parkedSweepEvery)
 	defer ticker.Stop()
@@ -51,39 +51,50 @@ func (p *Processor) RunParked(ctx context.Context, log logr.Logger) {
 	}
 }
 
-// sweepParked is one sweep. started is when the process started sweeping.
+// sweepParked is one sweep, and records when it last succeeded. started is
+// when the process started sweeping.
 func (p *Processor) sweepParked(ctx context.Context, log logr.Logger, started time.Time) {
+	if p.trySweep(ctx, log, started) {
+		p.Metrics.ParkedLastSweep.Set(float64(p.now().Unix()))
+	}
+}
+
+// trySweep reports whether everything the sweep needed worked: when NATS,
+// Milo or Resend fails, events can wait with nothing else to show it. Running
+// out of time with sends left still counts as working.
+func (p *Processor) trySweep(ctx context.Context, log logr.Logger, started time.Time) bool {
 	entries, err := p.Parked.List(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Error(err, "Failed to list parked calls")
 		}
-		return
+		return false
 	}
 	p.Metrics.Parked.Set(float64(len(entries)))
-	p.Metrics.ParkedLastSweep.Set(float64(p.now().Unix()))
 	if len(entries) == 0 {
-		return
+		return true
 	}
 	users, err := p.ReadyUsers.ReadyUsers(ctx)
 	if err != nil {
 		// Nothing expires either: a person may be ready.
 		log.Info("Failed to list the people who are ready", "reason", lookupErrorReason(err))
-		return
+		return false
 	}
-	keep := p.sendParked(ctx, log, entries, users)
+	keep, ok := p.sendParked(ctx, log, entries, users)
 	if p.now().Sub(started) >= parkedWarmUp {
-		p.expireParked(ctx, log, entries, keep)
+		ok = p.expireParked(ctx, log, entries, keep) && ok
 	}
+	return ok && ctx.Err() == nil
 }
 
 // sendParked sends the entries of users. An entry holds no user ID, so each
 // user's possible keys are looked for among the entries. It returns the keys
 // that must not expire in this sweep: those it is done with, and those of
-// ready people it didn't get to try.
+// ready people it didn't get to try. ok is false if NATS, Milo or Resend
+// failed.
 func (p *Processor) sendParked(
 	ctx context.Context, log logr.Logger, entries []ParkedEntry, users []string,
-) map[string]bool {
+) (keep map[string]bool, ok bool) {
 	byKey := make(map[string]int, len(entries))
 	for i, entry := range entries {
 		// Without a track there is nothing to send; the entry expires.
@@ -91,7 +102,7 @@ func (p *Processor) sendParked(
 			byKey[entry.Key] = i
 		}
 	}
-	keep := map[string]bool{}
+	keep, ok = map[string]bool{}, true
 	parked := map[string][]int{}
 	for _, user := range users {
 		for track := range tracks {
@@ -101,7 +112,7 @@ func (p *Processor) sendParked(
 			}
 			key := SendKey(user, plan.Event, plan.DedupKey)
 			// Two tracks can share a key.
-			if i, ok := byKey[key]; ok && !keep[key] {
+			if i, found := byKey[key]; found && !keep[key] {
 				keep[key] = true
 				parked[user] = append(parked[user], i)
 			}
@@ -114,20 +125,23 @@ func (p *Processor) sendParked(
 	for _, user := range users {
 		for _, i := range parked[user] {
 			if ctx.Err() != nil || p.now().Sub(began) >= parkedSendBudget {
-				return keep
+				return keep, ok
 			}
 			switch p.processParked(ctx, log, entries[i], user) {
 			case OutcomeSent, OutcomeDuplicate, OutcomeRecipientNotAllowed, OutcomeStaleClaim, OutcomeAmbiguous,
 				OutcomeRejected, OutcomeInvalid:
-				p.removeParked(ctx, log, entries[i])
+				ok = p.removeParked(ctx, log, entries[i]) && ok
 			case OutcomeRateLimited, OutcomeLedgerUnavailable:
-				return keep
+				return keep, false
+			case OutcomeLookupError, OutcomeNotSent:
+				ok = false
+				delete(keep, entries[i].Key)
 			default:
 				delete(keep, entries[i].Key)
 			}
 		}
 	}
-	return keep
+	return keep, ok
 }
 
 // processParked runs a parked call through the same checks and claim as a
@@ -149,15 +163,16 @@ func (p *Processor) processParked(ctx context.Context, log logr.Logger, entry Pa
 }
 
 // expireParked counts and removes entries parked for longer than ParkedFor,
-// except those in keep.
+// except those in keep. It reports whether NATS worked.
 func (p *Processor) expireParked(
 	ctx context.Context, log logr.Logger, entries []ParkedEntry, keep map[string]bool,
-) {
+) bool {
+	ok := true
 	ctx, cancel := context.WithTimeout(ctx, parkedExpiryBudget)
 	defer cancel()
 	for _, entry := range entries {
 		if ctx.Err() != nil {
-			return
+			return ok
 		}
 		if keep[entry.Key] || p.now().Sub(entry.At) < ParkedFor {
 			continue
@@ -165,6 +180,7 @@ func (p *Processor) expireParked(
 		sent, inFlight, err := p.Ledger.Peek(ctx, entry.Key)
 		if err != nil {
 			log.Error(err, "Failed to check a parked call before expiring it")
+			ok = false
 			continue
 		}
 		if inFlight {
@@ -178,14 +194,18 @@ func (p *Processor) expireParked(
 				"parkedIdHash", p.LogIDs.ID(entry.Key), "parkedAt", entry.At)
 			p.Metrics.Misses.WithLabelValues(missParkedExpired).Inc()
 		}
-		p.removeParked(ctx, log, entry)
+		ok = p.removeParked(ctx, log, entry) && ok
 	}
+	return ok
 }
 
-func (p *Processor) removeParked(ctx context.Context, log logr.Logger, entry ParkedEntry) {
+// removeParked reports whether the entry was removed.
+func (p *Processor) removeParked(ctx context.Context, log logr.Logger, entry ParkedEntry) bool {
 	writeCtx, cancel := detached(ctx)
 	defer cancel()
 	if err := p.Parked.Remove(writeCtx, entry); err != nil {
 		log.Error(err, "Failed to remove a parked call", "parkedIdHash", p.LogIDs.ID(entry.Key))
+		return false
 	}
+	return true
 }

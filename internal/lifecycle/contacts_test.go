@@ -213,11 +213,36 @@ func TestReadyUsers(t *testing.T) {
 	newsletter.Spec.SubjectRef = nil
 	lookup := newLookup(t, named("a", "ready", "r1"), named("b", "ready", "r2"), named("c", "no-provider", ""),
 		stale, deleting, newsletter)
-	lookup.Users = nil // reading a User would panic
+	live := &liveMilo{Reader: lookup.Users}
+	lookup.Users = live
 	users, err := lookup.ReadyUsers(context.Background())
 	if err != nil || len(users) != 1 || users[0] != "ready" {
 		t.Fatalf("ReadyUsers = %v, %v; want only ready", users, err)
 	}
+	if live.lists != 1 || live.gets != 0 {
+		t.Fatalf("%d live lists and %d User reads, want one small list", live.lists, live.gets)
+	}
+}
+
+// liveMilo counts live reads, and accepts only a list of one Contact's
+// metadata.
+type liveMilo struct {
+	client.Reader
+	lists, gets int
+}
+
+func (l *liveMilo) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	l.gets++
+	return l.Reader.Get(ctx, key, obj, opts...)
+}
+
+func (l *liveMilo) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	options := (&client.ListOptions{}).ApplyOptions(opts)
+	if _, ok := list.(*metav1.PartialObjectMetadataList); !ok || options.Limit != 1 {
+		return errors.New("a live list must be of one item's metadata")
+	}
+	l.lists++
+	return l.Reader.List(ctx, list, opts...)
 }
 
 // The cache keeps a hash of the address, never the address, and still

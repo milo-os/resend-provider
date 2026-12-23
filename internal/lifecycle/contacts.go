@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -77,8 +79,8 @@ func TrimContact(obj any) (any, error) {
 type MiloContacts struct {
 	// Reader lists Contacts, from a cache indexed by ContactSubjectIndex.
 	Reader client.Reader
-	// Users reads Users live, with get only, so the address compared is the
-	// User's current one.
+	// Users reads Milo live: Users with get only, so the address compared is
+	// the User's current one, and the Contact list ReadyUsers checks.
 	Users client.Reader
 	// Resend reads the address a Resend contact holds, to check it is the
 	// User's current one before anything is sent to it.
@@ -86,6 +88,9 @@ type MiloContacts struct {
 	// Allowed limits whose Contact is looked up. Nil means no limit.
 	Allowed *RecipientDomains
 }
+
+// liveCheckTimeout bounds ReadyUsers' live read.
+const liveCheckTimeout = 10 * time.Second
 
 // ErrRecipientNotAllowed means the User's current address is outside
 // MiloContacts.Allowed.
@@ -196,10 +201,22 @@ func (m *MiloContacts) userEmail(ctx context.Context, userID string) (email stri
 	return user.Spec.Email, user.Spec.Email != "", nil
 }
 
-// ReadyUsers satisfies the ReadyUsers interface from the cache alone: the
-// Users named by a Contact that has a current Resend contact. It is a cheap
-// filter, and leaves the addresses to Lookup.
+// ReadyUsers satisfies the ReadyUsers interface from the cache: the Users
+// named by a Contact that has a current Resend contact. It is a cheap filter,
+// and leaves the addresses to Lookup.
+//
+// The cache keeps answering from what it last saw when Milo can't be reached
+// or refuses the list, so new approvals would be missed without an error. One
+// Contact's metadata is listed live first, to find that out; the result is
+// discarded.
 func (m *MiloContacts) ReadyUsers(ctx context.Context) ([]string, error) {
+	liveCtx, cancel := context.WithTimeout(ctx, liveCheckTimeout)
+	defer cancel()
+	live := &metav1.PartialObjectMetadataList{}
+	live.SetGroupVersionKind(notificationmiloapiscomv1alpha1.SchemeGroupVersion.WithKind("ContactList"))
+	if err := m.Users.List(liveCtx, live, client.Limit(1)); err != nil {
+		return nil, fmt.Errorf("listing contacts live: %w", err)
+	}
 	contacts := &notificationmiloapiscomv1alpha1.ContactList{}
 	// The items share memory with the cache, so they must not be changed.
 	if err := m.Reader.List(ctx, contacts, client.UnsafeDisableDeepCopy); err != nil {

@@ -133,7 +133,7 @@ type SendMetrics struct {
 	Untracked prometheus.Counter
 	// Parked is how many calls were parked at the last sweep.
 	Parked prometheus.Gauge
-	// ParkedLastSweep is when the parked calls were last listed.
+	// ParkedLastSweep is when a sweep of the parked calls last succeeded.
 	ParkedLastSweep prometheus.Gauge
 }
 
@@ -168,7 +168,7 @@ func NewSendMetrics(reg prometheus.Registerer) *SendMetrics {
 	})
 	m.ParkedLastSweep = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "resend_provider_lifecycle_parked_last_sweep_timestamp_seconds",
-		Help: "When the parked calls were last listed, or when sweeping started. Zero in dry run.",
+		Help: "When a sweep of the parked calls last fully succeeded, or when sweeping started. Zero in dry run.",
 	})
 	reg.MustRegister(m.Outcomes, m.Misses, m.MarkFailed, m.GaveUp, m.Untracked, m.Parked, m.ParkedLastSweep)
 	// Start the misses at zero, so an alert on them has a series to read.
