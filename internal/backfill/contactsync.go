@@ -2,10 +2,12 @@ package backfill
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/go-logr/logr"
 	"golang.org/x/time/rate"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -44,7 +46,22 @@ type ContactSyncOptions struct {
 	MarkLimiter *rate.Limiter
 	// Sleep waits between retries. It defaults to a context-aware sleep.
 	Sleep func(context.Context, time.Duration) error
+	// ApplyTimeout is how long to wait for the controller to apply a marked
+	// Contact before stopping. It defaults to DefaultApplyTimeout.
+	ApplyTimeout time.Duration
+	// PollInterval is how often to check whether the controller applied a
+	// marked Contact. It defaults to two seconds.
+	PollInterval time.Duration
 }
+
+// DefaultApplyTimeout is how long the repair waits by default for the
+// controller to apply one marked Contact.
+const DefaultApplyTimeout = 2 * time.Minute
+
+// ErrNotApplied is returned when the controller didn't apply a marked
+// Contact in time. It may run a build that doesn't read
+// ResendContactSynced, or be failing to reach Resend.
+var ErrNotApplied = errors.New("the Contact controller did not apply a marked Contact in time")
 
 // ContactSyncResult counts what ContactSync found. It holds no names or
 // addresses.
@@ -70,6 +87,14 @@ type ContactSyncResult struct {
 	// Marked is the number of Stuck and UnfinishedMoves marked for the
 	// controller.
 	Marked int
+	// Applied is the number of marked Contacts the controller then applied,
+	// including ones an earlier run left marked. A run that stops early
+	// leaves at most one Contact marked and not applied, and the next run
+	// waits for that one before marking any other.
+	Applied int
+	// Outstanding is the number of Contacts an earlier run left marked and
+	// not applied, which this run waited for first.
+	Outstanding int
 	// Skipped is the number not compared: being deleted, not yet in Resend,
 	// recorded by the webhook as deleted in Resend, or with a change the
 	// controller hasn't applied yet. Nothing clears the webhook's
@@ -109,9 +134,26 @@ func ContactSync(ctx context.Context, opts ContactSyncOptions) (ContactSyncResul
 
 	// List everything before calling Resend, so a slow run never outlives
 	// its list's continue token.
-	keys, conflicting, err := listSyncKeys(ctx, opts.Client)
+	keys, marked, conflicting, err := listSyncKeys(ctx, opts.Client)
 	if err != nil {
 		return result, err
+	}
+
+	// A run that stopped, was killed or ran beside this one may have left
+	// Contacts marked and not yet applied. Wait for those before marking
+	// anything, so reruns never add to them.
+	if opts.Apply {
+		for _, key := range marked {
+			result.Outstanding++
+			applied, err := waitApplied(ctx, opts, key)
+			if err != nil {
+				logResult(log, opts.Apply, result)
+				return result, err
+			}
+			if applied {
+				result.Applied++
+			}
+		}
 	}
 
 	for _, key := range keys {
@@ -176,31 +218,91 @@ func ContactSync(ctx context.Context, opts ContactSyncOptions) (ContactSyncResul
 			continue
 		}
 		result.Marked++
+		// Mark the next Contact only once the controller has applied this
+		// one. Only a controller that reads ResendContactSynced does, so a
+		// controller without it never sees more than this one mark. With the
+		// wait for earlier runs' marks above, no backlog can build up across
+		// runs for a restart to release at once.
+		applied, err := waitApplied(ctx, opts, key)
+		if err != nil {
+			logResult(log, opts.Apply, result)
+			return result, err
+		}
+		if applied {
+			result.Applied++
+		}
 	}
 
-	log.Info("Compared Contacts with their Resend contacts", "apply", opts.Apply,
+	logResult(log, opts.Apply, result)
+	return result, nil
+}
+
+func logResult(log logr.Logger, apply bool, result ContactSyncResult) {
+	log.Info("Compared Contacts with their Resend contacts", "apply", apply,
 		"checked", result.Checked, "inSync", result.InSync, "stuck", result.Stuck,
 		"unfinishedMoves", result.UnfinishedMoves, "missing", result.Missing,
-		"conflicting", result.Conflicting, "marked", result.Marked,
+		"conflicting", result.Conflicting, "marked", result.Marked, "applied", result.Applied,
+		"outstanding", result.Outstanding,
 		"skipped", result.Skipped, "failed", result.Failed)
-	return result, nil
+}
+
+// waitApplied waits until the controller has applied the Contact again: its
+// ResendContactSynced observedGeneration is back at the Contact's
+// generation. A Contact deleted meanwhile takes its mark with it and returns
+// false.
+func waitApplied(ctx context.Context, opts ContactSyncOptions, key types.NamespacedName) (bool, error) {
+	timeout, interval := opts.ApplyTimeout, opts.PollInterval
+	if timeout <= 0 {
+		timeout = DefaultApplyTimeout
+	}
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		contact := &notificationmiloapiscomv1alpha1.Contact{}
+		err := opts.Client.Get(ctx, key, contact)
+		switch {
+		case apierrors.IsNotFound(err):
+			return false, nil
+		case err == nil:
+			synced := meta.FindStatusCondition(contact.Status.Conditions, controller.ResendContactSyncedCondition)
+			if synced != nil && synced.Reason != ResendContactResyncRequestedReason &&
+				synced.ObservedGeneration == contact.Generation {
+				return true, nil
+			}
+		case ctx.Err() != nil:
+			return false, ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			return false, fmt.Errorf("%w: waited %s; one Contact is left marked, and a rerun waits for it first",
+				ErrNotApplied, timeout)
+		}
+		if err := sleep(ctx, interval); err != nil {
+			return false, err
+		}
+	}
 }
 
 // listSyncKeys lists every Contact and returns their keys, and the Resend
 // contact IDs that Contacts with different names share.
-func listSyncKeys(ctx context.Context, reader client.Reader) ([]types.NamespacedName, map[string]bool, error) {
-	var keys []types.NamespacedName
+func listSyncKeys(ctx context.Context, reader client.Reader) (
+	keys, marked []types.NamespacedName, conflicting map[string]bool, err error,
+) {
 	names := map[string][2]string{}
-	conflicting := map[string]bool{}
+	conflicting = map[string]bool{}
 	listOpts := []client.ListOption{client.Limit(contactPageSize)}
 	for {
 		contacts := &notificationmiloapiscomv1alpha1.ContactList{}
 		if err := reader.List(ctx, contacts, listOpts...); err != nil {
-			return nil, nil, fmt.Errorf("failed to list contacts: %w", err)
+			return nil, nil, nil, fmt.Errorf("failed to list contacts: %w", err)
 		}
 		for i := range contacts.Items {
 			contact := &contacts.Items[i]
 			keys = append(keys, client.ObjectKeyFromObject(contact))
+			if isMarked(contact) {
+				marked = append(marked, client.ObjectKeyFromObject(contact))
+			}
 			id := contact.Status.ProviderID
 			if id == "" || !contact.DeletionTimestamp.IsZero() ||
 				meta.IsStatusConditionTrue(contact.Status.Conditions, notificationmiloapiscomv1alpha1.ContactDeletedCondition) {
@@ -221,7 +323,7 @@ func listSyncKeys(ctx context.Context, reader client.Reader) ([]types.Namespaced
 			names[id] = seen
 		}
 		if contacts.Continue == "" {
-			return keys, conflicting, nil
+			return keys, marked, conflicting, nil
 		}
 		listOpts = []client.ListOption{client.Limit(contactPageSize), client.Continue(contacts.Continue)}
 	}
@@ -234,6 +336,14 @@ const (
 	compare
 	unfinishedMove
 )
+
+// isMarked reports whether a repair marked the Contact and the controller
+// hasn't applied it since.
+func isMarked(contact *notificationmiloapiscomv1alpha1.Contact) bool {
+	synced := meta.FindStatusCondition(contact.Status.Conditions, controller.ResendContactSyncedCondition)
+	return synced != nil && synced.Reason == ResendContactResyncRequestedReason &&
+		synced.ObservedGeneration != contact.Generation
+}
 
 // syncState decides what the repair does with a Contact. It compares one
 // that has a Resend contact and that the controller considers applied; any

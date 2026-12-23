@@ -41,8 +41,13 @@ func createRepairContactsCommand() *cobra.Command {
 	cmd.Flags().Float64Var(&requestsPerSecond, "requests-per-second", 1,
 		"The most Resend reads per second this command makes, at most 2.")
 	// Each marked Contact makes the controller call Resend about 2 times for
-	// an in-place update, or about 5 plus 2 per group membership for a move.
-	// At 12 a minute a run of moves stays near 2 requests a second.
+	// an in-place update, or 7 to 10 for a move, counting the second read of
+	// the old contact's opt-outs before its delete, plus 2 per group
+	// membership. The command waits for the controller to apply each marked
+	// Contact before marking the next; the membership calls can still run
+	// after that, beside the next Contact's. At the cap of 12 a minute, moves
+	// with 3 memberships each make about 2.6 to 3.2 requests a second, plus
+	// the reads; the default of 6 halves that.
 	cmd.Flags().Float64Var(&marksPerMinute, "marks-per-minute", 6,
 		"With --apply, the most Contacts handed to the controller per minute, at most 12.")
 	return cmd

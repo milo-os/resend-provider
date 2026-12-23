@@ -2,10 +2,13 @@ package backfill
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr/funcr"
 	"golang.org/x/time/rate"
@@ -26,7 +29,7 @@ import (
 )
 
 func resendID(n int) string {
-	return "00000000-0000-4000-8000-00000000000" + string(rune('0'+n))
+	return "00000000-0000-4000-8000-10000000000" + string(rune('0'+n))
 }
 
 // syncContact is a Contact applied to Resend at generation 1, with Resend
@@ -83,7 +86,9 @@ func newSyncHarness(t *testing.T) *syncHarness {
 	h.resend.Add(&resendfake.Contact{ID: resendID(7), Email: "shared@example.test", First: "Cy"})
 	// 8: the new contact of a move whose old contact, 9, was never deleted.
 	h.resend.Add(&resendfake.Contact{ID: resendID(8), Email: "moved-on@example.test"})
-	h.resend.Add(&resendfake.Contact{ID: resendID(9), Email: "moved-from@example.test"})
+	// The person unsubscribed from mail to the old address after the copy.
+	h.resend.Add(&resendfake.Contact{ID: resendID(9), Email: "moved-from@example.test", Unsubscribed: true,
+		Topics: map[string]string{resendfake.TopicNews: "opt_out"}})
 
 	unfinished := syncContact("unfinished-move", 8, "moved-on@example.test", "")
 	meta.SetStatusCondition(&unfinished.Status.Conditions, metav1.Condition{
@@ -129,14 +134,61 @@ func newSyncHarness(t *testing.T) *syncHarness {
 	return h
 }
 
-func (h *syncHarness) run(t *testing.T, apply bool) ContactSyncResult {
+// run runs the repair. With apply, a controller runs beside it, as in a
+// cluster, and the names of the Contacts it applied are returned.
+func (h *syncHarness) run(t *testing.T, apply bool) (ContactSyncResult, map[string]bool) {
 	t.Helper()
-	result, err := ContactSync(h.ctx, ContactSyncOptions{Client: h.client, Provider: h.provider, Apply: apply,
-		MarkLimiter: rate.NewLimiter(rate.Inf, 1)})
+	stop := func() map[string]bool { return nil }
+	if apply {
+		stop = h.startController(t)
+	}
+	result, err := ContactSync(h.ctx, h.options(apply))
+	applied := stop()
 	if err != nil {
 		t.Fatalf("ContactSync: %v", err)
 	}
-	return result
+	return result, applied
+}
+
+func (h *syncHarness) options(apply bool) ContactSyncOptions {
+	return ContactSyncOptions{Client: h.client, Provider: h.provider, Apply: apply,
+		MarkLimiter: rate.NewLimiter(rate.Inf, 1), ApplyTimeout: 5 * time.Second, PollInterval: time.Millisecond}
+}
+
+// startController reconciles every Contact the repair marks, as a
+// controller that reads ResendContactSynced does. stop returns the names of
+// the Contacts it reconciled.
+func (h *syncHarness) startController(t *testing.T) (stop func() map[string]bool) {
+	t.Helper()
+	r := &controller.ContactController{Client: h.client, EmailProvider: *emailprovider.NewService(h.provider, "from", "")}
+	r.Finalizers = finalizerpkg.NewFinalizers()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan map[string]bool)
+	go func() {
+		reconciled := map[string]bool{}
+		defer func() { done <- reconciled }()
+		for ctx.Err() == nil {
+			contacts := &notificationmiloapiscomv1alpha1.ContactList{}
+			if err := h.client.List(ctx, contacts); err != nil {
+				continue
+			}
+			for i := range contacts.Items {
+				c := &contacts.Items[i]
+				synced := meta.FindStatusCondition(c.Status.Conditions, controller.ResendContactSyncedCondition)
+				if synced == nil || synced.ObservedGeneration != 0 {
+					continue
+				}
+				if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(c)}); err == nil {
+					reconciled[c.Name] = true
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	return func() map[string]bool {
+		cancel()
+		return <-done
+	}
 }
 
 func (h *syncHarness) syncedGeneration(t *testing.T, name string) int64 {
@@ -150,7 +202,7 @@ func (h *syncHarness) syncedGeneration(t *testing.T, name string) int64 {
 
 func TestContactSync_DryRunCountsAndWritesNothing(t *testing.T) {
 	h := newSyncHarness(t)
-	got := h.run(t, false)
+	got, _ := h.run(t, false)
 	want := ContactSyncResult{Checked: 6, InSync: 2, Stuck: 2, UnfinishedMoves: 1, Missing: 1, Conflicting: 1, Skipped: 3}
 	if got != want {
 		t.Fatalf("got %+v, want %+v", got, want)
@@ -201,22 +253,19 @@ func (h *syncHarness) reconcile(t *testing.T, name string) {
 // is not marked, so nobody is created in Resend again.
 func TestContactSync_ApplyMarksStuckContactsForTheController(t *testing.T) {
 	h := newSyncHarness(t)
-	got := h.run(t, true)
-	if got.Marked != 3 {
+	got, applied := h.run(t, true)
+	if got.Marked != 3 || got.Applied != 3 {
 		t.Fatalf("got %+v", got)
 	}
-	for name, want := range map[string]int64{
-		"in-sync": 1, "moved": 0, "renamed": 0, "unfinished-move": 0,
-		"gone": 1, "shared-a": 1, "shared-b": 1, "deleted-in-resend": 1,
-	} {
-		if g := h.syncedGeneration(t, name); g != want {
-			t.Fatalf("%s: Synced generation %d, want %d", name, g, want)
+	if want := map[string]bool{"moved": true, "renamed": true, "unfinished-move": true}; !maps.Equal(applied, want) {
+		t.Fatalf("the controller applied %v, want %v", applied, want)
+	}
+	for _, name := range []string{"moved", "renamed", "unfinished-move"} {
+		if g := h.syncedGeneration(t, name); g != 1 {
+			t.Fatalf("%s: Synced generation %d after the controller applied it", name, g)
 		}
 	}
-
-	for _, name := range []string{"moved", "unfinished-move", "gone"} {
-		h.reconcile(t, name)
-	}
+	h.reconcile(t, "gone")
 	h.resend.Mu.Lock()
 	defer h.resend.Mu.Unlock()
 	if len(h.resend.Resubscribed) > 0 {
@@ -241,6 +290,112 @@ func TestContactSync_ApplyMarksStuckContactsForTheController(t *testing.T) {
 	}
 	if _, oldLeft := h.resend.Contacts[resendID(9)]; oldLeft {
 		t.Fatal("the unfinished move's old contact was not removed")
+	}
+	if moved := h.resend.Contacts[resendID(8)]; !moved.Unsubscribed || moved.Topics[resendfake.TopicNews] != "opt_out" {
+		t.Fatalf("the old contact's opt-outs were not carried before its delete: %+v", moved)
+	}
+}
+
+// With no controller that reads ResendContactSynced, the repair stops after
+// the first mark: only one Contact is left marked, and nothing builds up for
+// a later controller to apply at once.
+func TestContactSync_StopsWhenTheControllerIgnoresMarks(t *testing.T) {
+	h := newSyncHarness(t)
+	opts := h.options(true)
+	opts.ApplyTimeout = 50 * time.Millisecond
+	got, err := ContactSync(h.ctx, opts)
+	if !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("got %v, want ErrNotApplied", err)
+	}
+	if got.Marked != 1 || got.Applied != 0 {
+		t.Fatalf("got %+v", got)
+	}
+	marked := 0
+	for _, name := range []string{"moved", "renamed", "unfinished-move"} {
+		if h.syncedGeneration(t, name) == 0 {
+			marked++
+		}
+	}
+	if marked != 1 {
+		t.Fatalf("%d Contacts left marked, want 1", marked)
+	}
+}
+
+// A rerun first waits for the Contact an earlier run left marked. With no
+// controller applying marks, it stops without marking another; with one, it
+// goes on once that Contact is applied.
+func TestContactSync_RerunWaitsForEarlierMark(t *testing.T) {
+	h := newSyncHarness(t)
+	opts := h.options(true)
+	opts.ApplyTimeout = 50 * time.Millisecond
+	if _, err := ContactSync(h.ctx, opts); !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("first run: got %v, want ErrNotApplied", err)
+	}
+
+	got, err := ContactSync(h.ctx, opts)
+	if !errors.Is(err, ErrNotApplied) {
+		t.Fatalf("rerun: got %v, want ErrNotApplied", err)
+	}
+	if got.Outstanding != 1 || got.Marked != 0 {
+		t.Fatalf("rerun: got %+v", got)
+	}
+	marked := 0
+	for _, name := range []string{"moved", "renamed", "unfinished-move"} {
+		if h.syncedGeneration(t, name) == 0 {
+			marked++
+		}
+	}
+	if marked != 1 {
+		t.Fatalf("%d Contacts left marked after the rerun, want 1", marked)
+	}
+
+	got, applied := h.run(t, true)
+	if got.Outstanding != 1 || got.Marked != 2 || got.Applied != 3 {
+		t.Fatalf("run with a controller: got %+v", got)
+	}
+	if want := map[string]bool{"moved": true, "renamed": true, "unfinished-move": true}; !maps.Equal(applied, want) {
+		t.Fatalf("the controller applied %v, want %v", applied, want)
+	}
+}
+
+// A Contact deleted while marked takes its mark with it and is not counted
+// as applied.
+func TestContactSync_DeletedWhileMarkedIsNotApplied(t *testing.T) {
+	h := newSyncHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			contacts := &notificationmiloapiscomv1alpha1.ContactList{}
+			if err := h.client.List(ctx, contacts); err == nil {
+				for i := range contacts.Items {
+					if isMarked(&contacts.Items[i]) {
+						_ = h.client.Delete(ctx, &contacts.Items[i])
+					}
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	got, err := ContactSync(h.ctx, h.options(true))
+	cancel()
+	<-done
+	if err != nil {
+		t.Fatalf("ContactSync: %v", err)
+	}
+	if got.Marked != 3 || got.Applied != 0 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// A dry run needs no controller.
+func TestContactSync_DryRunNeedsNoController(t *testing.T) {
+	h := newSyncHarness(t)
+	opts := h.options(false)
+	opts.ApplyTimeout = time.Millisecond
+	if _, err := ContactSync(h.ctx, opts); err != nil {
+		t.Fatalf("ContactSync: %v", err)
 	}
 }
 
@@ -276,14 +431,14 @@ func TestContactSync_UnfinishedMoveIsMarkedOnlyIfItsContactExists(t *testing.T) 
 			delete(h.resend.Contacts, tc.remove)
 			h.resend.Mu.Unlock()
 
-			got := h.run(t, true)
+			before := h.contactCount()
+			got, applied := h.run(t, true)
 			if got.Missing != tc.wantMissing {
 				t.Fatalf("got %+v", got)
 			}
-			if marked := h.syncedGeneration(t, "unfinished-move") == 0; marked != tc.wantMarked {
-				t.Fatalf("marked = %v, want %v", marked, tc.wantMarked)
+			if applied["unfinished-move"] != tc.wantMarked {
+				t.Fatalf("marked = %v, want %v", applied["unfinished-move"], tc.wantMarked)
 			}
-			before := h.contactCount()
 			h.reconcile(t, "unfinished-move")
 			if after := h.contactCount(); after > before {
 				t.Fatalf("a Resend contact was created: %d, then %d", before, after)
@@ -327,7 +482,7 @@ func TestContactSync_SharerWithoutNameIsNoConflict(t *testing.T) {
 			h := newSyncHarness(t)
 			h.edit(t, "shared-a", func(c *notificationmiloapiscomv1alpha1.Contact) { c.Spec.GivenName = "Cz" })
 			h.edit(t, "shared-b", quiet)
-			if got := h.run(t, false); got.Conflicting != 0 || got.Stuck != 3 {
+			if got, _ := h.run(t, false); got.Conflicting != 0 || got.Stuck != 3 {
 				t.Fatalf("got %+v", got)
 			}
 		})
@@ -343,7 +498,7 @@ func TestContactSync_ConflictingUnfinishedMoveIsNotMarked(t *testing.T) {
 		c.Spec.GivenName = "Fa"
 		c.Status.ProviderID = resendID(8)
 	})
-	got := h.run(t, true)
+	got, _ := h.run(t, true)
 	if got.UnfinishedMoves != 0 || got.Conflicting != 3 {
 		t.Fatalf("got %+v", got)
 	}
