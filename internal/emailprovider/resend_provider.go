@@ -49,7 +49,8 @@ func newResendEmailProvider(apiKey string, baseURL *url.URL) *ResendEmailProvide
 	return &ResendEmailProvider{client: client}
 }
 
-// SendEmail satisfies the EmailProvider interface. It returns the resend delivery id of the email.
+// SendEmail satisfies the EmailProvider interface. It returns the resend delivery id of the email,
+// or a RecipientRefusedError if Resend refused the recipient address.
 func (r *ResendEmailProvider) SendEmail(ctx context.Context, input SendEmailInput) (SendEmailOutput, error) {
 	output := SendEmailOutput{
 		DeliveryID: "",
@@ -87,9 +88,14 @@ func (r *ResendEmailProvider) SendEmail(ctx context.Context, input SendEmailInpu
 		request.Text = ""
 		request.Template = &resend.EmailTemplate{Id: input.Template.ID, Variables: variables}
 	}
-	resp, err := r.client.Emails.SendWithOptions(ctx, request, &resend.SendEmailOptions{IdempotencyKey: input.IdempotencyKey})
+	var failure sendFailure
+	resp, err := r.client.Emails.SendWithOptions(withSendFailure(ctx, &failure), request, &resend.SendEmailOptions{IdempotencyKey: input.IdempotencyKey})
 	if err != nil {
-		return output, fmt.Errorf("failed to send email using resend: %w", err)
+		err = fmt.Errorf("failed to send email using resend: %w", err)
+		if failure.recipientRefused() {
+			return output, &RecipientRefusedError{Err: err}
+		}
+		return output, err
 	}
 
 	output.DeliveryID = resp.Id
