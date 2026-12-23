@@ -164,6 +164,10 @@ func ContactSync(ctx context.Context, opts ContactSyncOptions) (ContactSyncResul
 		// Read each Contact again: the list may be minutes old.
 		contact := &notificationmiloapiscomv1alpha1.Contact{}
 		if err := opts.Client.Get(ctx, key, contact); err != nil {
+			if ctx.Err() != nil {
+				logResult(log, opts.Apply, result)
+				return result, ctx.Err()
+			}
 			if apierrors.IsNotFound(err) {
 				result.Skipped++
 			} else {
@@ -218,6 +222,11 @@ func ContactSync(ctx context.Context, opts ContactSyncOptions) (ContactSyncResul
 			return result, err
 		}
 		if err := markForResync(ctx, opts.Client, contact); err != nil {
+			// A cancelled run, such as one that lost its lock, stops here.
+			if ctx.Err() != nil {
+				logResult(log, opts.Apply, result)
+				return result, ctx.Err()
+			}
 			failed("mark", err)
 			continue
 		}

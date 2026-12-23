@@ -467,6 +467,50 @@ func TestContactSync_RecoveredReadOfUnappliedContactIsNotApplied(t *testing.T) {
 	}
 }
 
+// A run cancelled while marking, such as one that lost its lock, stops at
+// once with the context's error.
+func TestContactSync_CancelDuringMarkStops(t *testing.T) {
+	h := newSyncHarness(t)
+	ctx, cancel := context.WithCancelCause(h.ctx)
+	lost := errors.New("lost the lock")
+	opts := h.options(true)
+	opts.Client = interceptor.NewClient(h.client.(client.WithWatch), interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object,
+			patch client.Patch, o ...client.SubResourcePatchOption) error {
+			cancel(lost)
+			return ctx.Err()
+		},
+	})
+	got, err := ContactSync(ctx, opts)
+	if !errors.Is(err, context.Canceled) || !errors.Is(context.Cause(ctx), lost) {
+		t.Fatalf("got %v (cause %v), want the run cancelled", err, context.Cause(ctx))
+	}
+	if got.Marked != 0 || got.Failed != 0 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// A run cancelled while reading a Contact again stops at once.
+func TestContactSync_CancelDuringReadStops(t *testing.T) {
+	h := newSyncHarness(t)
+	ctx, cancel := context.WithCancelCause(h.ctx)
+	opts := h.options(true)
+	opts.Client = interceptor.NewClient(h.client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+			o ...client.GetOption) error {
+			cancel(errors.New("lost the lock"))
+			return ctx.Err()
+		},
+	})
+	got, err := ContactSync(ctx, opts)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want the run cancelled", err)
+	}
+	if got.Failed != 0 || got.Checked != 0 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
 // A dry run needs no controller.
 func TestContactSync_DryRunNeedsNoController(t *testing.T) {
 	h := newSyncHarness(t)
