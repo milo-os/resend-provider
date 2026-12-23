@@ -468,3 +468,107 @@ func TestMove_FinalWriteKeepsAnotherWritersCondition(t *testing.T) {
 	}
 	h.assertNewestHandled(moveSecond)
 }
+
+// The person unsubscribes from mail sent to the old address after their
+// choices were copied and before the old contact is deleted: the delete
+// failed and is retried, as when the repair hands back an unfinished move.
+// The retry carries the opt-out to the new contact before deleting the old.
+func TestMove_OptOutAfterCopyIsCarriedBeforeDelete(t *testing.T) {
+	for name, optOut := range map[string]func(*resendfake.Contact){
+		"global unsubscribe": func(c *resendfake.Contact) { c.Unsubscribed = true },
+		"topic":              func(c *resendfake.Contact) { c.Topics[resendfake.TopicNews] = "opt_out" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newMoveHarness(t)
+			// Subscribed to everything when the move copies the choices.
+			h.resend.Mu.Lock()
+			old := h.resend.Contacts[moveOldID]
+			old.Unsubscribed = false
+			old.Topics = map[string]string{resendfake.TopicNews: "opt_in"}
+			h.resend.Mu.Unlock()
+
+			h.changeAddress(moveSecond)
+			h.resend.Fail["DELETE delete"] = 1
+			if err := h.reconcile(); err == nil {
+				t.Fatal("want the delete failure")
+			}
+
+			h.resend.Mu.Lock()
+			optOut(h.resend.Contacts[moveOldID])
+			h.resend.Mu.Unlock()
+
+			if err := h.reconcile(); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+			c := h.contact()
+			h.resend.Mu.Lock()
+			defer h.resend.Mu.Unlock()
+			if _, left := h.resend.Contacts[moveOldID]; left {
+				t.Fatal("the old contact was not deleted")
+			}
+			got := h.resend.Contacts[c.Status.ProviderID]
+			want := &resendfake.Contact{Topics: map[string]string{resendfake.TopicNews: "opt_in"}}
+			optOut(want)
+			if got == nil || got.Unsubscribed != want.Unsubscribed ||
+				got.Topics[resendfake.TopicNews] != want.Topics[resendfake.TopicNews] {
+				t.Fatalf("the opt-out was not carried: %+v", got)
+			}
+			if len(h.resend.Resubscribed) > 0 {
+				t.Fatalf("a write subscribed someone: %v", h.resend.Resubscribed)
+			}
+		})
+	}
+}
+
+// If the old contact's opt-outs can't be read again, it is not deleted.
+func TestMove_CarryFailureKeepsOldContact(t *testing.T) {
+	h := newMoveHarness(t)
+	h.changeAddress(moveSecond)
+	h.resend.Fail["DELETE delete"] = 1
+	if err := h.reconcile(); err == nil {
+		t.Fatal("want the delete failure")
+	}
+	h.resend.Fail["GET list-topics"] = 1
+	if err := h.reconcile(); err == nil {
+		t.Fatal("want the carry failure")
+	}
+	h.resend.Mu.Lock()
+	_, left := h.resend.Contacts[moveOldID]
+	h.resend.Mu.Unlock()
+	if !left {
+		t.Fatal("the old contact was deleted without its opt-outs carried")
+	}
+	if err := h.reconcile(); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	h.assertOptOutsOn(moveSecond)
+}
+
+// The person unsubscribes from mail sent to the old address in the seconds
+// between the copy and the delete of a single reconcile: the delete carries
+// it over.
+func TestMove_OptOutBetweenCopyAndDeleteIsCarried(t *testing.T) {
+	h := newMoveHarness(t)
+	h.resend.Mu.Lock()
+	old := h.resend.Contacts[moveOldID]
+	old.Unsubscribed = false
+	old.Topics = map[string]string{resendfake.TopicNews: "opt_in"}
+	h.resend.Mu.Unlock()
+	// The record write comes after the copy and before the delete.
+	h.beforeStatus = func(_ client.Client, obj *notificationv1.Contact) {
+		if meta.FindStatusCondition(obj.Status.Conditions, ResendContactMoveCondition) == nil {
+			return
+		}
+		h.resend.Mu.Lock()
+		defer h.resend.Mu.Unlock()
+		if c := h.resend.Contacts[moveOldID]; c != nil {
+			c.Unsubscribed = true
+			c.Topics[resendfake.TopicNews] = "opt_out"
+		}
+	}
+	h.changeAddress(moveSecond)
+	if err := h.reconcile(); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	h.assertOptOutsOn(moveSecond)
+}

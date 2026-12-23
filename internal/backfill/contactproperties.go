@@ -104,7 +104,7 @@ func ContactProperties(ctx context.Context, opts ContactPropertiesOptions) (Cont
 
 		if !ensured {
 			for key := range target.properties {
-				if err := callWithRetry(ctx, opts, func() error {
+				if err := callWithRetry(ctx, pacing{Limiter: opts.Limiter, Sleep: opts.Sleep}, func() error {
 					return opts.Provider.EnsureContactProperty(ctx, emailprovider.EnsureContactPropertyInput{Key: key})
 				}); err != nil {
 					return result, fmt.Errorf("failed to ensure contact property %s: %w", key, err)
@@ -113,7 +113,7 @@ func ContactProperties(ctx context.Context, opts ContactPropertiesOptions) (Cont
 			ensured = true
 		}
 
-		err := callWithRetry(ctx, opts, func() error {
+		err := callWithRetry(ctx, pacing{Limiter: opts.Limiter, Sleep: opts.Sleep}, func() error {
 			return opts.Provider.UpdateContactProperties(ctx, emailprovider.UpdateContactPropertiesInput{
 				ContactId:  target.providerID,
 				Properties: target.properties,
@@ -187,9 +187,15 @@ func listTargets(ctx context.Context, reader client.Reader) ([]*target, int, err
 	}
 }
 
+// pacing is how a backfill spaces its Resend requests.
+type pacing struct {
+	Limiter *rate.Limiter
+	Sleep   func(context.Context, time.Duration) error
+}
+
 // callWithRetry waits for the limiter and calls fn, retrying after Resend's
 // Retry-After when Resend answers 429.
-func callWithRetry(ctx context.Context, opts ContactPropertiesOptions, fn func() error) error {
+func callWithRetry(ctx context.Context, opts pacing, fn func() error) error {
 	for attempt := 0; ; attempt++ {
 		if err := opts.Limiter.Wait(ctx); err != nil {
 			return err

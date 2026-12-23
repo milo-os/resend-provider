@@ -176,6 +176,8 @@ type GetContactInput struct {
 type GetContactOutput struct {
 	ContactId    string
 	Email        string
+	GivenName    string
+	FamilyName   string
 	Unsubscribed bool
 	Properties   map[string]string
 }

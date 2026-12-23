@@ -390,6 +390,8 @@ func (r *ResendEmailProvider) GetContact(ctx context.Context, input GetContactIn
 	output := GetContactOutput{
 		ContactId:    resp.Id,
 		Email:        resp.Email,
+		GivenName:    resp.FirstName,
+		FamilyName:   resp.LastName,
 		Unsubscribed: resp.Unsubscribed,
 	}
 	for key, value := range resp.Properties {
