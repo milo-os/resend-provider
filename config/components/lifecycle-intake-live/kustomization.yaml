@@ -1,0 +1,12 @@
+# What the lifecycle intake needs mounted before DRY_RUN is turned off: client
+# certificates and CAs for NATS and Milo, and a kubeconfig. Add it after
+# lifecycle-intake. It leaves DRY_RUN alone and holds no environment's names:
+# the environment patches in its issuers, certificate names and ConfigMaps.
+# See docs/lifecycle-intake.md.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - path: deployment-patch.yaml
+    target:
+      kind: Deployment
+      name: lifecycle-intake

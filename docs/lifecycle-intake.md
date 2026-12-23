@@ -269,18 +269,45 @@ buckets exist, the Contact cache has synced and the event definitions exist.
    metric the cluster's NATS exporter publishes. Sent keys never expire: about
    1.2 KB per person, so 64 MiB holds about 50,000 people.
 
-10. **NATS client certificate:** mount one from the `nats` ClusterIssuer, as
-    rudderstack-provider does, and set `NATS_URL`
-    (`tls://nats.nats-system.svc.cluster.local:4222`), `NATS_TLS_CERT`,
-    `NATS_TLS_KEY` and `NATS_TLS_CA`. The client needs read and write on the
-    two buckets only.
+10. **Mounts for NATS and Milo:** add the component
+    `components/lifecycle-intake-live` after the intake's. It gives the pod
+    the volumes, mounts and file paths below, changes nothing else, and
+    leaves `DRY_RUN` alone:
 
-11. **Milo access:** mount a kubeconfig for Milo's control plane and set
-    `KUBECONFIG`, as the webhook does, with a client certificate whose
-    identity is not `system:masters`. Apply `lifecycle-intake/milo-rbac` to
-    Milo and bind the ClusterRole `email-provider-resend-lifecycle-intake`
-    (get, list and watch on `contacts`, and get on `users`, nothing more) to
-    that identity with a ClusterRoleBinding, since the cache watches every
+    ```yaml
+    spec:
+      components:
+        - ../components/lifecycle-intake
+        - ../components/lifecycle-intake-live
+    ```
+
+    A Flux Kustomization whose `path` is `./components/lifecycle-intake`
+    lists only `../lifecycle-intake-live`.
+    Listed before the intake's component, or without it, this one adds
+    nothing and reports no error.
+
+    The patches and ConfigMaps in this table must land in the same change as
+    the component. Without them the pod can't mount its volumes and doesn't
+    start, even in dry run:
+
+    | Volume | The environment patches in |
+    |---|---|
+    | `nats-client-tls` | `issuer-name`, `issuer-kind` and `common-name` of a client certificate NATS accepts |
+    | `nats-ca` | The name of a ConfigMap with the NATS server's CA in `ca.crt` |
+    | `milo-client-tls` | `issuer-name`, `issuer-kind` and `common-name` of a client certificate Milo accepts, not in `system:masters` |
+    | `milo-ca` | The name of a ConfigMap with Milo's CA in `ca.crt` |
+    | `milo-kubeconfig` | The name of a ConfigMap with a kubeconfig in `kubeconfig` |
+
+    The kubeconfig reads the CA from `/etc/kubernetes/pki/trust/ca.crt`, and
+    the certificate and key from `/etc/kubernetes/pki/client/tls.crt` and
+    `tls.key`. Set `NATS_URL` too, such as
+    `tls://nats.nats-system.svc.cluster.local:4222`. The NATS client needs
+    read and write on the two buckets only.
+
+11. **Milo role:** apply `lifecycle-intake/milo-rbac` to Milo and bind the
+    ClusterRole `email-provider-resend-lifecycle-intake` (get, list and watch
+    on `contacts`, and get on `users`, nothing more) to the Milo certificate's
+    identity with a ClusterRoleBinding, since the cache watches every
     namespace. Users are read one at a time, never listed or watched, to
     match a Contact to the User's current address. The intake holds no
     address: the cache keeps a hash, and nothing logs or counts one.

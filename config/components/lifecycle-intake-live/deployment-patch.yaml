@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lifecycle-intake
+spec:
+  template:
+    spec:
+      containers:
+        - name: lifecycle-intake
+          env:
+            - name: NATS_TLS_CERT
+              value: /etc/nats-client-tls/tls.crt
+            - name: NATS_TLS_KEY
+              value: /etc/nats-client-tls/tls.key
+            - name: NATS_TLS_CA
+              value: /etc/nats-ca/ca.crt
+            - name: KUBECONFIG
+              value: /etc/milo-control-plane/config/kubeconfig
+          volumeMounts:
+            - name: nats-client-tls
+              mountPath: /etc/nats-client-tls
+              readOnly: true
+            - name: nats-ca
+              mountPath: /etc/nats-ca
+              readOnly: true
+            # The kubeconfig names the two directories below.
+            - name: milo-kubeconfig
+              mountPath: /etc/milo-control-plane/config
+              readOnly: true
+            - name: milo-ca
+              mountPath: /etc/kubernetes/pki/trust
+              readOnly: true
+            - name: milo-client-tls
+              mountPath: /etc/kubernetes/pki/client
+              readOnly: true
+      volumes:
+        # The environment adds issuer-name, issuer-kind and common-name to
+        # both certificates.
+        - name: nats-client-tls
+          csi:
+            driver: csi.cert-manager.io
+            readOnly: true
+            volumeAttributes:
+              csi.cert-manager.io/duration: 720h
+              csi.cert-manager.io/renew-before: 528h
+              csi.cert-manager.io/key-usages: digital signature,key encipherment,client auth
+              csi.cert-manager.io/fs-group: "65532"
+        - name: milo-client-tls
+          csi:
+            driver: csi.cert-manager.io
+            readOnly: true
+            volumeAttributes:
+              csi.cert-manager.io/duration: 720h
+              csi.cert-manager.io/renew-before: 528h
+              csi.cert-manager.io/key-usages: client auth
+              csi.cert-manager.io/fs-group: "65532"
+        # The environment creates these ConfigMaps, or patches in its own
+        # names.
+        - name: nats-ca
+          configMap:
+            name: nats-ca
+        - name: milo-ca
+          configMap:
+            name: milo-ca
+        - name: milo-kubeconfig
+          configMap:
+            name: milo-kubeconfig
