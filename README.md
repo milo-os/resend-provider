@@ -24,6 +24,8 @@
 
 * **Status Tracking**: Kubernetes conditions for email delivery states (Pending/Delivered/Failed)
 
+* **Refused addresses**: If Resend refuses the `to` address as invalid, the Email's `Delivered` condition goes `False` with reason `EmailRecipientRefused` and the send isn't retried. Every other send error is retried, including a refused `cc` or `bcc` address. Emails can't be edited, and correcting the User's address doesn't restart a failed Email, so create a new one.
+
 * **Event Correlation**: Indexes emails by providerID for efficient webhook event processing
 
 * **Priority Support**: Configurable retry delays based on email priority

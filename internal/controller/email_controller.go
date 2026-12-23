@@ -42,6 +42,11 @@ import (
 // Unlike the generic delivery-failure reason, this condition is NOT retried.
 const EmailRecipientUserNotFoundReason = "EmailRecipientUserNotFound"
 
+// EmailRecipientRefusedReason is a terminal reason set on the Email's Delivered
+// condition when Resend refuses the recipient address. It is NOT retried.
+// Emails are immutable, so a corrected address needs a new Email.
+const EmailRecipientRefusedReason = "EmailRecipientRefused"
+
 // EmailReconciler reconciles a Email object
 type EmailController struct {
 	Client client.Client
@@ -89,10 +94,10 @@ func (r *EmailController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// address would otherwise be written to the logs.
 	log.Info("Reconciling Email", "email", email.Name, "template", email.Spec.TemplateRef.Name, "userRef", email.Spec.Recipient.UserRef.Name)
 
-	// Terminal failure: the recipient User no longer exists, the email can
-	// never be delivered, and retrying would loop forever. Skip all work.
-	if cond := meta.FindStatusCondition(email.Status.Conditions, notificationmiloapiscomv1alpha1.EmailDeliveredCondition); cond != nil && cond.Reason == EmailRecipientUserNotFoundReason {
-		log.Info("Email is in terminal failed state, recipient user not found. Skipping reconciliation.", "email", email.Name)
+	// Terminal failure: the email can never be delivered, and retrying would
+	// loop forever. Skip all work.
+	if reason, failed := terminalFailureReason(email); failed {
+		log.Info("Email is in terminal failed state. Skipping reconciliation.", "email", email.Name, "reason", reason)
 		return ctrl.Result{}, nil
 	}
 
@@ -148,6 +153,11 @@ func (r *EmailController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		if stderrors.As(err, &templateErr) {
 			reason = templateErr.Reason
 		}
+		var refusedErr *emailprovider.RecipientRefusedError
+		refused := stderrors.As(err, &refusedErr)
+		if refused {
+			reason = EmailRecipientRefusedReason
+		}
 		if err := r.updateEmailStatus(ctx, base, email, metav1.Condition{
 			Type:               notificationmiloapiscomv1alpha1.EmailDeliveredCondition,
 			Status:             metav1.ConditionFalse,
@@ -156,6 +166,9 @@ func (r *EmailController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 			LastTransitionTime: metav1.Now(),
 		}); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to update Email status: %w", err)
+		}
+		if refused {
+			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{RequeueAfter: r.Config.GetWaitTimeBeforeRetry(email.Spec.Priority)}, nil
 	}
@@ -207,6 +220,20 @@ func isEmailAlreadySent(email *notificationmiloapiscomv1alpha1.Email) bool {
 	}
 
 	return false
+}
+
+// terminalFailureReason returns the reason of the Email's Delivered condition
+// if it marks a failure that is never retried.
+func terminalFailureReason(email *notificationmiloapiscomv1alpha1.Email) (string, bool) {
+	cond := meta.FindStatusCondition(email.Status.Conditions, notificationmiloapiscomv1alpha1.EmailDeliveredCondition)
+	if cond == nil {
+		return "", false
+	}
+	switch cond.Reason {
+	case EmailRecipientUserNotFoundReason, EmailRecipientRefusedReason:
+		return cond.Reason, true
+	}
+	return "", false
 }
 
 // updateEmailStatus sets the given condition on the email and patches the
