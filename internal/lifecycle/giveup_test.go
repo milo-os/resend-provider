@@ -29,12 +29,12 @@ func (h *harness) gaveUp(outcome Outcome) float64 {
 // first failure, then answered 200 and counted once as a miss.
 func TestGiveUp_AfterTheWindowCountsOnce(t *testing.T) {
 	h := newGiveUpHarness(t)
-	h.processor.Contacts = contacts{}
+	h.processor.Contacts = noUser
 	call := signedUpCall("m-1")
 
 	for _, step := range []time.Duration{0, time.Hour, time.Hour - time.Second} {
 		h.now = h.now.Add(step)
-		if got := h.process(t, call); got != OutcomeNoContact {
+		if got := h.process(t, call); got != OutcomeNoUser {
 			t.Fatalf("within the window: got %s", got)
 		}
 	}
@@ -43,8 +43,8 @@ func TestGiveUp_AfterTheWindowCountsOnce(t *testing.T) {
 	if got != OutcomeGaveUp || got.HTTPStatus() != http.StatusOK {
 		t.Fatalf("after the window: got %s (%d)", got, got.HTTPStatus())
 	}
-	if h.misses(OutcomeGaveUp) != 1 || h.gaveUp(OutcomeNoContact) != 1 {
-		t.Fatalf("misses{gave_up} = %v, gave_up{no_contact} = %v", h.misses(OutcomeGaveUp), h.gaveUp(OutcomeNoContact))
+	if h.misses(OutcomeGaveUp) != 1 || h.gaveUp(OutcomeNoUser) != 1 {
+		t.Fatalf("misses{gave_up} = %v, gave_up{no_user} = %v", h.misses(OutcomeGaveUp), h.gaveUp(OutcomeNoUser))
 	}
 	// A later copy is a duplicate, not a second loss.
 	if got := h.process(t, call); got != OutcomeDuplicate || h.misses(OutcomeGaveUp) != 1 {
@@ -56,14 +56,14 @@ func TestGiveUp_AfterTheWindowCountsOnce(t *testing.T) {
 // backlog, still gets its full window of attempts.
 func TestGiveUp_OldCallArrivingLateStillGetsAttempts(t *testing.T) {
 	h := newGiveUpHarness(t)
-	h.processor.Contacts = contacts{}
+	h.processor.Contacts = noUser
 	call := signedUpCall("m-1")
 	call.ReceivedAt = h.now.Add(-10 * time.Hour).Format(time.RFC3339Nano)
-	if got := h.process(t, call); got != OutcomeNoContact {
+	if got := h.process(t, call); got != OutcomeNoUser {
 		t.Fatalf("first attempt: got %s, want a retry", got)
 	}
 	h.now = h.now.Add(time.Hour)
-	if got := h.process(t, call); got != OutcomeNoContact {
+	if got := h.process(t, call); got != OutcomeNoUser {
 		t.Fatalf("an hour later: got %s, want a retry", got)
 	}
 }
@@ -160,7 +160,7 @@ func TestGiveUp_RateLimitedIsNeverGivenUpButStartsTheClock(t *testing.T) {
 		t.Fatalf("a 429 past the window: got %s, want rate_limited", got)
 	}
 	// The next failure is a 5xx, and the clock started at the first 429.
-	h.processor.Contacts = contacts{}
+	h.processor.Contacts = noUser
 	if got := h.process(t, call); got != OutcomeGaveUp {
 		t.Fatalf("got %s, want gave_up", got)
 	}
@@ -169,7 +169,7 @@ func TestGiveUp_RateLimitedIsNeverGivenUpButStartsTheClock(t *testing.T) {
 // Several calls for one event, all failing, count one lost event.
 func TestGiveUp_OneEventCountedOnceAcrossCalls(t *testing.T) {
 	h := newGiveUpHarness(t)
-	h.processor.Contacts = contacts{}
+	h.processor.Contacts = noUser
 	calls := []Call{signedUpCall("m-1"), signedUpCall("m-2")}
 	for _, call := range calls {
 		h.process(t, call)
@@ -190,10 +190,10 @@ func TestGiveUp_OneEventCountedOnceAcrossCalls(t *testing.T) {
 // other attempt may send it.
 func TestGiveUp_ClaimInFlightPastTheWindowIsNotGivenUp(t *testing.T) {
 	h := newGiveUpHarness(t)
-	h.processor.Contacts = contacts{}
+	h.processor.Contacts = noUser
 	call := signedUpCall("m-1")
 	// Start the clock with a failure, well before the claim.
-	if got := h.process(t, call); got != OutcomeNoContact {
+	if got := h.process(t, call); got != OutcomeNoUser {
 		t.Fatalf("got %s", got)
 	}
 	h.now = h.now.Add(3 * time.Hour)
@@ -208,6 +208,9 @@ func TestGiveUp_ClaimInFlightPastTheWindowIsNotGivenUp(t *testing.T) {
 		t.Fatal("a claim in flight was given up")
 	}
 }
+
+// noUser finds no User, which is retried rather than parked.
+var noUser = erroringLookup{err: ErrUserNotFound}
 
 // erroringLookup fails every lookup with err.
 type erroringLookup struct{ err error }

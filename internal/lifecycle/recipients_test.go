@@ -147,7 +147,7 @@ func newLimitHarness(t *testing.T, allowed string, objs ...client.Object) (*harn
 	if allowed != "" {
 		lookup.Allowed = mustParse(t, allowed)
 	}
-	h.processor.Contacts = lookup
+	h.processor.Contacts, h.processor.ReadyUsers = lookup, lookup
 	return h, lookup
 }
 
@@ -164,13 +164,13 @@ func (h *harness) expectNoTrace(t *testing.T) {
 	if requests != 0 {
 		t.Errorf("%d requests reached Resend, want none", requests)
 	}
-	for _, bucket := range []jetstream.KeyValue{h.processor.Ledger.Sent, h.processor.Ledger.Messages} {
+	for _, bucket := range []jetstream.KeyValue{h.processor.Ledger.Sent, h.processor.Ledger.Messages, h.processor.Parked.kv} {
 		if keys, err := bucket.Keys(context.Background()); !errors.Is(err, jetstream.ErrNoKeysFound) {
 			t.Errorf("%s holds %v (%v), want nothing", bucket.Bucket(), keys, err)
 		}
 	}
 	for _, reason := range []Outcome{OutcomeStaleClaim, OutcomeAmbiguous, OutcomeRejected, OutcomeInvalid,
-		missReleaseFailed, OutcomeGaveUp} {
+		missReleaseFailed, OutcomeGaveUp, missParkedExpired} {
 		if got := h.misses(reason); got != 0 {
 			t.Errorf("misses{%s} = %v, want 0", reason, got)
 		}
@@ -237,8 +237,11 @@ func TestProcess_RecipientAllowed(t *testing.T) {
 // it is retried and given up as without a limit.
 func TestProcess_LimitStillRetriesAMissingUser(t *testing.T) {
 	h, _ := newLimitHarness(t, "example.com")
-	if got := h.process(t, personCall); got != OutcomeNoContact {
-		t.Fatalf("got %s, want no_contact", got)
+	if got := h.process(t, personCall); got != OutcomeNoUser {
+		t.Fatalf("got %s, want no_user", got)
+	}
+	if entries := h.parked(t); len(entries) != 0 {
+		t.Fatalf("a missing user's call was parked: %+v", entries)
 	}
 	h.now = h.now.Add(testGiveUpAfter)
 	if got := h.process(t, personCall); got != OutcomeGaveUp || h.misses(OutcomeGaveUp) != 1 {

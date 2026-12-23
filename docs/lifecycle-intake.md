@@ -8,7 +8,7 @@ what it would send and needs neither NATS, Milo nor a Resend key. With a
 
 | Answer | When |
 |---|---|
-| 200 | Calls handled: sent, already sent, with no Resend output, outside the recipient limit, or given up and counted as missed |
+| 200 | Calls handled: sent, already sent, [parked](#parking) until the person has a Contact, with no Resend output, outside the recipient limit, or given up and counted as missed |
 | 400 | Body isn't JSON, or a call has no `type` |
 | 401 | No accepted bearer token |
 | 404 / 405 | Another path, or a method other than POST |
@@ -16,7 +16,7 @@ what it would send and needs neither NATS, Milo nor a Resend key. With a
 | 415 | Content type isn't `application/json` |
 | 422 | Resend refused an event for good; counted as a miss |
 | 429 | Over 20 authenticated requests per second (burst 100), over the intake's share of Resend's limit, or a body that ran past 10 seconds before reaching some of its calls |
-| 503 | Retry: the person has no Contact yet, another worker holds the send, the ledger or Milo is unreachable, or Resend failed before taking the event |
+| 503 | Retry: no User has the call's user ID, there is no room to park the call, another worker holds the send, the ledger or Milo is unreachable, or Resend failed before taking the event |
 
 A body is answered with the worst of its calls' answers, so one call to
 retry makes RudderStack retry the body. Calls already sent are then skipped.
@@ -32,7 +32,9 @@ the first 12 hex characters of an HMAC-SHA256 keyed with
 `LIFECYCLE_LOG_HMAC_KEY`. Traits, properties and context are never decoded,
 and the `Authorization` header and the body are never logged. The logger also
 redacts any email address. Rotating the log key only breaks correlation of
-log lines across the change.
+log lines across the change. `parkedIdHash` is the same kind of hash of the
+event's ledger key: it links a parked call's expiry, which can't name the
+user, to the line that parked it.
 
 ## Metrics
 
@@ -42,11 +44,13 @@ log lines across the change.
 | `resend_provider_lifecycle_calls_total` | `type`, `result` (`mapped`, `ignored`, `anonymous`) |
 | `resend_provider_lifecycle_events_total` | `event`, `dry_run` |
 | `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` (`recipient_not_allowed` for a person outside the recipient limit) |
-| `resend_provider_lifecycle_misses_total` | `reason` (`stale_claim`, `ambiguous`, `rejected`, `invalid`, `release_failed`, `gave_up`) |
+| `resend_provider_lifecycle_misses_total` | `reason` (`stale_claim`, `ambiguous`, `rejected`, `invalid`, `release_failed`, `gave_up`, `parked_expired`) |
 | `resend_provider_lifecycle_gave_up_total` | `outcome` that kept failing |
 | `resend_provider_lifecycle_retries_untracked_total` | |
 | `resend_provider_lifecycle_mark_sent_failures_total` | |
 | `resend_provider_lifecycle_catalog_drift_total` | |
+| `resend_provider_lifecycle_parked` | |
+| `resend_provider_lifecycle_parked_last_sweep_timestamp_seconds` | |
 
 ## Sending
 
@@ -71,16 +75,17 @@ claimed a newsletter Contact by address, at the User's current email. So the
 intake reads the User named by `userId` (a live get, one per call), and uses
 the one Contact that names that User and has exactly the User's current
 email, and that Contact's Resend contact. A Contact naming the User with any
-other address is ignored. A missing User, a User without an email, no match
-or more than one, and a Contact whose current spec the Contact controller
-hasn't handled yet (during an email change its Resend contact can still be
-the old address's) all count as no Contact yet, and are retried. Before sending,
+other address is ignored. A User without an email, no match or more
+than one, and a Contact whose current spec the Contact controller hasn't
+handled yet (during an email change its Resend contact can still be the old
+address's) all count as no usable Contact yet, and the call is
+[parked](#parking). A missing User is retried instead. Before sending,
 the intake reads the Resend contact and checks that it holds the User's
 current address: the Contact's condition alone can't show that, since the
 contact webhook stamps it with the current generation when it confirms an
 earlier update. The Contact cache can lag the API server by its watch delay;
 since the User and the Resend contact are read live and must match, a
-lagging cache can only cause a retry. The worst case is an address change
+lagging cache can only cause a delay. The worst case is an address change
 that completes between that read and the send, a window of the limiter wait
 (up to `--resend-max-wait`, 5 seconds) and the send: that one event goes to
 the person's previous address, or, if the move already deleted that Resend
@@ -91,7 +96,7 @@ contact after an address change. The contact webhook can stamp the Update
 condition with the new generation before the controller has reconciled it,
 and the controller then never moves the Resend contact; the intake refuses
 to send, so nothing goes to the old address, but every event for that person
-is retried and then given up. This is existing webhook behaviour, to fix in
+is parked and then expires. This is existing webhook behaviour, to fix in
 a follow-up.
 
 The cache holds a hash of each Contact's address,
@@ -149,22 +154,55 @@ seconds for them. A body starts no new call after 10 seconds and defers the
 rest with 429. The intake keeps reconnecting to NATS through an outage,
 answering 503 and reporting not ready meanwhile, and exits if the NATS
 connection or the Contact cache stops for good. At startup it refuses a
-`lifecycle-sent` bucket with a TTL, in memory, or that discards old keys.
+`lifecycle-sent` or `lifecycle-parked` bucket with a TTL, in memory, or that
+discards old keys.
 
 Each send carries the ledger key as Resend's `Idempotency-Key`. Resend's
 send-event docs say a repeat within 24 hours starts no new run; only staging
 can show it does, and only then should `--retry-ambiguous-sends` be turned on.
 
-A user without a Contact gets 503 so RudderStack retries. Milo creates a
-Contact only once a User is approved, and `Signed Up` arrives at sign-up, so
-until parking lands a user approved more than 2 hours after signing up
-loses that event: it is given up and counted as
-`gave_up_total{outcome="no_contact"}`.
-
 Resend's automation docs say a globally unsubscribed contact never receives
 automation emails, and a step whose topic the contact opted out of is
 skipped. Whether an event for an unsubscribed contact still starts a run is
 not documented; staging has to show it.
+
+## Parking
+
+Milo creates a Contact only once a User is approved, but `Signed Up` arrives
+at sign-up. So a call for a User without a usable Contact is parked: stored in
+the `lifecycle-parked` bucket and answered 200. Every minute the intake looks
+for parked people who now have one, and sends through the same checks as a
+live call, including the recipient limit and the sent ledger.
+
+- **What is stored:** a hash of the person, event and dedup key, the
+  RudderStack track name, and when the call was first parked. No user ID,
+  message ID or address. Repeated calls for an event share one entry.
+- **14 days:** a call still parked then is dropped and counted as
+  `misses{reason="parked_expired"}`, which fires the misses alert. Nothing
+  expires in the first 5 minutes after a start, so Prometheus sees the count
+  rise. Milo never gives a rejected or never-approved User a Contact, so their
+  sign-ups end here too: a `parked_expired` miss isn't always a fault.
+- **Unclear sends:** a parked send that may or may not have happened counts as
+  sent and as a miss, even with `--retry-ambiguous-sends` on, since Resend
+  keeps an `Idempotency-Key` for only 24 hours.
+- **Limits:** about 10,000 entries, checked before each write, and the
+  bucket's 16 MiB, which NATS enforces. When either is reached, new calls get
+  503. RudderStack retries them, and one that never fits is given up and
+  counted as `gave_up_total{outcome="park_full"}`.
+- **A User that doesn't exist** is never parked, so made-up user IDs can't
+  fill the bucket. The call gets 503 and is given up as
+  `gave_up_total{outcome="no_user"}`.
+
+Besides the misses, alert on:
+
+- `resend_provider_lifecycle_parked > 8000`;
+- `time() - resend_provider_lifecycle_parked_last_sweep_timestamp_seconds > 900`,
+  only where `DRY_RUN` is `false`, since a dry run never sweeps and reports 0;
+- the bucket's stream, `KV_lifecycle-parked`, passing 80% of its bytes.
+
+Restoring `lifecycle-sent` from a backup older than `lifecycle-parked` can
+send an event twice, because an entry can outlive the record that it was
+sent. Restore the two together, or purge the parked entries.
 
 ## Limiting who is emailed
 
@@ -194,8 +232,12 @@ A skip isn't a miss, so it fires no alert. It isn't recorded in the ledger
 either, so if the list is widened, later events for that person are sent. A
 skipped event itself is sent only if RudderStack delivers it again.
 
-A User that is missing, has no email or can't be read is still retried, and
-can be given up as a miss, because their domain is unknown.
+A User that is missing or can't be read is still retried, and can be given up
+as a miss, because their domain is unknown. One with no email is parked.
+
+The limit is checked again when a parked call is sent. A person who leaves the
+allowed domains before having a Contact is skipped only once they have one;
+otherwise their call expires and counts as a miss.
 
 In dry run with a limit, the intake reads each person's User from Milo and
 logs whether it would send or skip. It still answers 200 and writes nothing.
@@ -305,12 +347,15 @@ It can't tell that step 15 was missed.
 
 9. **NATS buckets:** apply `lifecycle-intake/nats` from the bundle with NACK
    in the NATS namespace, as `rudderstack-provider-nats-config` does. It
-   creates `lifecycle-sent` (no TTL, file storage, `preventDelete`) and
-   `lifecycle-messages` (7 days). Check that the NATS cluster offers 3
-   replicas, and alert when either bucket's stream (`KV_lifecycle-sent`,
-   `KV_lifecycle-messages`) passes 80% of its 64 MiB, on the JetStream bytes
-   metric the cluster's NATS exporter publishes. Sent keys never expire: about
-   1.2 KB per person, so 64 MiB holds about 50,000 people.
+   creates `lifecycle-sent` and `lifecycle-parked` (no TTL, file storage,
+   `preventDelete`) and `lifecycle-messages` (7 days). Check that the
+   NATS cluster offers 3 replicas, and alert when any bucket's stream
+   (`KV_lifecycle-sent`, `KV_lifecycle-messages`, `KV_lifecycle-parked`)
+   passes 80% of its `maxBytes`, on the JetStream bytes metric the cluster's
+   NATS exporter publishes. Sent keys never expire: about 1.2 KB per person,
+   so 64 MiB holds about 50,000 people. If the cluster's backup job fails on a
+   stream it doesn't list, or on a listed one that doesn't exist, exclude
+   `KV_lifecycle-parked` before creating the bucket, then include it.
 
 10. **Mounts for NATS and Milo:** add the component
     `components/lifecycle-intake-live` after the intake's. It gives the pod
@@ -345,7 +390,13 @@ It can't tell that step 15 was missed.
     the certificate and key from `/etc/kubernetes/pki/client/tls.crt` and
     `tls.key`. Set `NATS_URL` too, such as
     `tls://nats.nats-system.svc.cluster.local:4222`. The NATS client needs
-    read and write on the two buckets only.
+    read and write on the three buckets only. Where its permissions are
+    scoped, `KV_lifecycle-parked` also needs stream purge
+    (`$JS.API.STREAM.PURGE.KV_lifecycle-parked`), to remove entries, and
+    consumer create (`$JS.API.CONSUMER.CREATE.KV_lifecycle-parked.>`), to list
+    them. Without consumer create the intake refuses to start; without purge
+    it starts, but logs `Failed to remove a parked call`, never frees room,
+    and counts an expired call again every sweep.
 
 11. **Milo role:** apply `lifecycle-intake/milo-rbac` to Milo and bind the
     ClusterRole `email-provider-resend-lifecycle-intake` (get, list and watch

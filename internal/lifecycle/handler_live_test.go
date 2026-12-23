@@ -8,17 +8,17 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// A body mixing a call that can be sent with one whose person has no
-// Contact yet is retried as a whole. The retry sends only what is left.
+// A body mixing a call that can be sent with one whose User doesn't exist
+// yet is retried as a whole. The retry sends only what is left.
 func TestHandler_LiveBodyIsRetriedUntilEveryCallIsDone(t *testing.T) {
 	h := newHarness(t)
 	ti := newTestIntake(t, nil, 0)
 	ti.handler.opts.DryRun = false
 	ti.handler.opts.Processor = h.processor
 	h.processor.Metrics = NewSendMetrics(prometheus.NewRegistry())
-	h.processor.Contacts = contacts{userID: "contact-1"}
+	h.processor.Contacts = existing{userID: "contact-1"}
 
-	body := `[` + signedUp + `,{"type":"track","event":"MCP Used","userId":"unapproved-user","messageId":"m-9"}]`
+	body := `[` + signedUp + `,{"type":"track","event":"MCP Used","userId":"new-user","messageId":"m-9"}]`
 	if got := ti.post(t, "Bearer "+currentToken, body).Code; got != http.StatusServiceUnavailable {
 		t.Fatalf("got %d, want 503 so RudderStack retries", got)
 	}
@@ -26,7 +26,7 @@ func TestHandler_LiveBodyIsRetriedUntilEveryCallIsDone(t *testing.T) {
 		t.Fatalf("sends = %d, want the sign-up only", h.resend.count())
 	}
 
-	h.processor.Contacts = contacts{userID: "contact-1", "unapproved-user": "contact-2"}
+	h.processor.Contacts = existing{userID: "contact-1", "new-user": "contact-2"}
 	if got := ti.post(t, "Bearer "+currentToken, body).Code; got != http.StatusOK {
 		t.Fatalf("retry: got %d, want 200", got)
 	}
