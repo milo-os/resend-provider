@@ -124,6 +124,10 @@ var _ = ginkgo.Describe("Contacts sharing a Resend contact", func() {
 			ObservedGeneration: 1,
 		})
 		meta.SetStatusCondition(&changed.Status.Conditions, metav1.Condition{
+			Type: ResendContactSyncedCondition, Status: metav1.ConditionTrue,
+			Reason: ResendContactAppliedReason, ObservedGeneration: 1,
+		})
+		meta.SetStatusCondition(&changed.Status.Conditions, metav1.Condition{
 			Type:   ResendContactReadyCondition,
 			Status: metav1.ConditionTrue,
 			Reason: ResendContactCreatedReason,
@@ -157,6 +161,10 @@ var _ = ginkgo.Describe("Contacts sharing a Resend contact", func() {
 			Status:             metav1.ConditionTrue,
 			Reason:             notificationv1.ContactUpdatedReason,
 			ObservedGeneration: 1,
+		})
+		meta.SetStatusCondition(&changed.Status.Conditions, metav1.Condition{
+			Type: ResendContactSyncedCondition, Status: metav1.ConditionTrue,
+			Reason: ResendContactAppliedReason, ObservedGeneration: 1,
 		})
 		meta.SetStatusCondition(&changed.Status.Conditions, metav1.Condition{
 			Type:   ResendContactReadyCondition,

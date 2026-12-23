@@ -227,7 +227,22 @@ func (r *ContactController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	oldStatus := contact.Status.DeepCopy()
 	original := contact.DeepCopy()
 	resendReadyCond := meta.FindStatusCondition(contact.Status.Conditions, ResendContactReadyCondition)
-	updatedCond := meta.FindStatusCondition(contact.Status.Conditions, notificationmiloapiscomv1alpha1.ContactUpdatedCondition)
+	// A Contact from before ResendContactSynced first records the generation
+	// its Update condition shows, before anything else, so a webhook event
+	// from now on can't move that record. The next reconcile applies any
+	// change from there.
+	if recordLegacyGeneration(contact) {
+		if err := r.Client.Status().Patch(ctx, contact,
+			client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{}),
+			client.FieldOwner("contact-controller")); err != nil {
+			if errors.IsConflict(err) {
+				return ctrl.Result{Requeue: true}, nil
+			}
+			return ctrl.Result{}, fmt.Errorf("failed to record the applied generation: %w", err)
+		}
+		return ctrl.Result{Requeue: true}, nil
+	}
+	applied, known := appliedGeneration(contact)
 
 	switch {
 	// First creation – condition not present yet
@@ -259,9 +274,10 @@ func (r *ContactController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			LastTransitionTime: metav1.Now(),
 			ObservedGeneration: contact.GetGeneration(),
 		})
+		markApplied(contact)
 
-	// Update – generation changed since we last processed the object
-	case updatedCond != nil && updatedCond.ObservedGeneration != contact.GetGeneration():
+	// Update – generation changed since this controller last applied it
+	case known && applied != contact.GetGeneration():
 		log.Info("Contact updated")
 
 		providerID, err := r.moveContact(ctx, contact, original)
@@ -270,6 +286,8 @@ func (r *ContactController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, fmt.Errorf("failed to update Contact on email provider: %w", err)
 		}
 		contact.Status.ProviderID = providerID
+
+		markApplied(contact)
 
 		// Update condition
 		meta.SetStatusCondition(&contact.Status.Conditions, metav1.Condition{
