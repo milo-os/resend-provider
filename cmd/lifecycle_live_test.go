@@ -2,13 +2,25 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/prometheus/client_golang/prometheus"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"go.miloapis.com/email-provider-resend/internal/lifecycle"
+	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
+	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 )
 
 func startTestNATS(t *testing.T) (string, jetstream.JetStream) {
@@ -72,6 +84,76 @@ func TestSetupLiveRefusesMissingOrUnsafeBuckets(t *testing.T) {
 			}
 			if _, err := js.KeyValue(ctx, "lifecycle-sent"); tc.sent.Bucket == "" && err == nil {
 				t.Fatal("the intake created the sent bucket")
+			}
+		})
+	}
+}
+
+// The live processor applies the recipient limit.
+func TestNewLiveProcessorAppliesTheRecipientLimit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		allowed string
+		want    lifecycle.Outcome
+	}{
+		"outside the limit": {"example.com", lifecycle.OutcomeRecipientNotAllowed},
+		// No Contact exists, so getting past the limit ends here.
+		"inside the limit": {"example.test", lifecycle.OutcomeNoContact},
+		"no limit":         {"", lifecycle.OutcomeNoContact},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := liveConfig{giveUpAfter: time.Hour}
+			if tc.allowed != "" {
+				var err error
+				if cfg.allowed, err = lifecycle.ParseRecipientDomains(tc.allowed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, js := startTestNATS(t)
+			bucket := func(name string) jetstream.KeyValue {
+				kv, err := js.CreateKeyValue(t.Context(), jetstream.KeyValueConfig{Bucket: name})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return kv
+			}
+			scheme := runtime.NewScheme()
+			if err := iamv1alpha1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			if err := notificationmiloapiscomv1alpha1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			milo := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(&iamv1alpha1.User{
+					ObjectMeta: metav1.ObjectMeta{Name: "user-1"},
+					Spec:       iamv1alpha1.UserSpec{Email: "person@example.test"},
+				}).
+				WithIndex(&notificationmiloapiscomv1alpha1.Contact{},
+					lifecycle.ContactSubjectIndex, lifecycle.ContactSubjectIndexer).
+				Build()
+			var requests atomic.Int32
+			resend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			t.Cleanup(resend.Close)
+			base, err := url.Parse(resend.URL + "/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			logIDs, err := lifecycle.NewLogIDs(testLogKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			processor := newLiveProcessor(cfg,
+				&lifecycle.Ledger{Sent: bucket("lifecycle-sent"), Messages: bucket("lifecycle-messages")},
+				milo, milo, lifecycle.NewResendSender("re_test_not_a_real_key", base, 2, time.Second),
+				lifecycle.NewSendMetrics(prometheus.NewRegistry()), logIDs)
+
+			got := processor.Process(t.Context(), newLogger(),
+				lifecycle.Call{Type: "track", Event: "Signed Up", UserID: "user-1", MessageID: "m-1"})
+			if got != tc.want || requests.Load() != 0 {
+				t.Fatalf("got %s with %d Resend requests, want %s with none", got, requests.Load(), tc.want)
 			}
 		})
 	}

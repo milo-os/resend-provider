@@ -3,11 +3,12 @@
 `lifecycle-intake` receives calls from RudderStack's Webhook destination at
 `POST /lifecycle/v1/rudderstack`, authenticates and counts them, and turns
 mapped track calls into Resend events. In dry run, the default, it only logs
-what it would send and needs neither NATS, Milo nor a Resend key.
+what it would send and needs neither NATS, Milo nor a Resend key. With a
+[recipient limit](#limiting-who-is-emailed) on, dry run needs Milo.
 
 | Answer | When |
 |---|---|
-| 200 | Calls handled: sent, already sent, with no Resend output, or given up and counted as missed |
+| 200 | Calls handled: sent, already sent, with no Resend output, outside the recipient limit, or given up and counted as missed |
 | 400 | Body isn't JSON, or a call has no `type` |
 | 401 | No accepted bearer token |
 | 404 / 405 | Another path, or a method other than POST |
@@ -40,7 +41,7 @@ log lines across the change.
 | `resend_provider_lifecycle_requests_total` | `code` |
 | `resend_provider_lifecycle_calls_total` | `type`, `result` (`mapped`, `ignored`, `anonymous`) |
 | `resend_provider_lifecycle_events_total` | `event`, `dry_run` |
-| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` |
+| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` (`recipient_not_allowed` for a person outside the recipient limit) |
 | `resend_provider_lifecycle_misses_total` | `reason` (`stale_claim`, `ambiguous`, `rejected`, `invalid`, `release_failed`, `gave_up`) |
 | `resend_provider_lifecycle_gave_up_total` | `outcome` that kept failing |
 | `resend_provider_lifecycle_retries_untracked_total` | |
@@ -165,6 +166,47 @@ automation emails, and a step whose topic the contact opted out of is
 skipped. Whether an event for an unsubscribed contact still starts a run is
 not documented; staging has to show it.
 
+## Limiting who is emailed
+
+`ALLOWED_RECIPIENT_DOMAINS` limits whose events are sent. It is a comma
+separated list of domains, such as `example.com,example.test`. It is an
+environment variable only; there is no flag.
+
+An event goes to whatever automations are enabled in that Resend team. The
+intake can't choose or see which. The limit controls only whose events are
+sent.
+
+- **Unset** means no limit: events are sent for everyone.
+- **Set but empty** is an error. The intake refuses to start.
+- **Any bad entry** is an error too, such as an empty one, a trailing comma,
+  `@example.com`, `*.example.com` or `localhost`. The error gives the entry's
+  position, not its value.
+- **The whole domain must match**, ignoring case. `example.com` doesn't allow
+  `sub.example.com`; a subdomain needs its own entry.
+
+The intake compares the User's current email, from the same live read it uses
+to find the Contact. It does so before it looks for a Contact or calls
+Resend. A person outside the list is skipped: the intake answers 200, logs
+one line without the address or domain, and counts the outcome
+`recipient_not_allowed`.
+
+A skip isn't a miss, so it fires no alert. It isn't recorded in the ledger
+either, so if the list is widened, later events for that person are sent. A
+skipped event itself is sent only if RudderStack delivers it again.
+
+A User that is missing, has no email or can't be read is still retried, and
+can be given up as a miss, because their domain is unknown.
+
+In dry run with a limit, the intake reads each person's User from Milo and
+logs whether it would send or skip. It still answers 200 and writes nothing.
+If the User is missing, has no email or can't be read within 5 seconds, it
+logs that it can't tell. If Milo is slow, a body of several calls can pass
+its 10 second budget, and the calls left get a 429 as usual. This needs the
+Milo mounts from step 10, the role from step 11 and egress to Milo from step
+13, but no Resend key or NATS connection. The component in step 10 mounts the
+NATS volumes too, so its NATS patches are still needed for the pod to start.
+Without a Milo kubeconfig it can load, the intake refuses to start.
+
 ## Enabling it in an environment
 
 The intake is the kustomize component `components/lifecycle-intake`. The
@@ -257,8 +299,9 @@ add the component.
 
 ### Before setting `DRY_RUN` to `false`
 
-The intake refuses to start without all of these, and starts only once the
+The intake refuses to start without steps 9 to 13, and starts only once the
 buckets exist, the Contact cache has synced and the event definitions exist.
+It can't tell that step 15 was missed.
 
 9. **NATS buckets:** apply `lifecycle-intake/nats` from the bundle with NACK
    in the NATS namespace, as `rudderstack-provider-nats-config` does. It
@@ -323,6 +366,13 @@ buckets exist, the Contact cache has synced and the event definitions exist.
     of the Resend contact and the event, so the default sends about one
     event a second, over 80,000 a day, against production's under 25,000
     events a month.
+
+15. **Recipient limit:** where not everyone should be emailed, such as
+    staging, set `ALLOWED_RECIPIENT_DOMAINS`; see
+    [Limiting who is emailed](#limiting-who-is-emailed). Then check the
+    startup log for `Sending only for people at the allowed recipient domains`
+    with the right number of `domains`. An older image ignores the setting
+    silently and sends for everyone, so don't go on without that line.
 
 Then set `DRY_RUN` to `"false"`.
 

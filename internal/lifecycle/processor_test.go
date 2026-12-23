@@ -65,9 +65,12 @@ func startNATS(t *testing.T) (*natsserver.Server, *Ledger) {
 const statusInvalidIdempotent = 4091
 
 // fakeResend answers events/send with the statuses it is given, in turn,
-// then 202, and records every send.
+// then 202, and records every send. With an address, every contact it is
+// asked for holds that address.
 type fakeResend struct {
 	mu       sync.Mutex
+	requests int // of any kind
+	address  string
 	statuses []int
 	sends    []recordedSend
 	delay    time.Duration
@@ -79,6 +82,15 @@ type recordedSend struct {
 }
 
 func (f *fakeResend) handle(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.requests++
+	address := f.address
+	f.mu.Unlock()
+	if id, ok := strings.CutPrefix(r.URL.Path, "/contacts/"); ok && address != "" {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"object": "contact", "id": id, "email": address})
+		return
+	}
 	if r.URL.Path != "/events/send" {
 		w.WriteHeader(http.StatusNotFound)
 		return

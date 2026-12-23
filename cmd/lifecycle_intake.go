@@ -39,6 +39,11 @@ const (
 	envDryRun              = "DRY_RUN"
 )
 
+// envAllowedDomains limits whose events are sent to people with an address at
+// one of these domains, comma separated. Unset means no limit. It has no
+// flag, because a manifest's $(VAR) argument can't express unset.
+const envAllowedDomains = "ALLOWED_RECIPIENT_DOMAINS"
+
 // intakeConfig holds the lifecycle intake's settings.
 type intakeConfig struct {
 	listenAddress  string
@@ -58,7 +63,8 @@ type intakeConfig struct {
 
 // createLifecycleIntakeCommand returns the command that serves RudderStack's
 // Webhook destination. In dry run it classifies and counts calls and needs
-// neither NATS, Milo nor a Resend key; otherwise it sends.
+// neither NATS, Milo nor a Resend key, except Milo with a recipient limit;
+// otherwise it sends.
 func createLifecycleIntakeCommand() *cobra.Command {
 	cfg := intakeConfig{}
 	cmd := &cobra.Command{
@@ -71,6 +77,10 @@ func createLifecycleIntakeCommand() *cobra.Command {
 					return fmt.Errorf("%s=%q is not a boolean", envDryRun, v)
 				}
 				cfg.dryRun = parsed
+			}
+			var err error
+			if cfg.live.allowed, err = allowedDomains(os.LookupEnv); err != nil {
+				return err
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
@@ -111,6 +121,20 @@ func createLifecycleIntakeCommand() *cobra.Command {
 		"Retry sends whose outcome is unknown, such as a Resend 5xx or timeout, relying on Resend's "+
 			"Idempotency-Key. Off counts them as sent. Turn on only once staging shows Resend honours the key.")
 	return cmd
+}
+
+// allowedDomains reads the recipient limit, nil when it is unset. Set but
+// empty is an error: it could mean everyone or no one.
+func allowedDomains(lookupEnv func(string) (string, bool)) (*lifecycle.RecipientDomains, error) {
+	value, ok := lookupEnv(envAllowedDomains)
+	if !ok {
+		return nil, nil
+	}
+	allowed, err := lifecycle.ParseRecipientDomains(value)
+	if err != nil {
+		return nil, fmt.Errorf("refusing to start: %s: %w (unset it for no limit)", envAllowedDomains, err)
+	}
+	return allowed, nil
 }
 
 // runLifecycleIntake validates cfg and the secrets from getenv, then serves
@@ -163,6 +187,12 @@ func runLifecycleIntake(
 		}
 		defer cleanup()
 		processor, isReady = live, liveReady
+	} else if cfg.live.allowed != nil {
+		recipients, err := dryRunRecipients(cfg.live.allowed)
+		if err != nil {
+			return fmt.Errorf("refusing to start: %s needs Milo, in dry run too: %w", envAllowedDomains, err)
+		}
+		processor.DryRunRecipients = recipients
 	}
 	handler := lifecycle.NewHandler(lifecycle.Options{
 		Processor:    processor,
@@ -235,6 +265,10 @@ func runLifecycleIntake(
 		})
 	}
 
+	if cfg.live.allowed != nil {
+		log.Info("Sending only for people at the allowed recipient domains",
+			"setting", envAllowedDomains, "domains", cfg.live.allowed.Len())
+	}
 	log.Info("Starting lifecycle intake", "address", cfg.listenAddress, "path", lifecycle.Path,
 		"dryRun", cfg.dryRun, "tls", cfg.certDir != "")
 	if ready != nil {

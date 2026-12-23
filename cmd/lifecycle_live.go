@@ -11,7 +11,10 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/prometheus/client_golang/prometheus"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	k8sconfig "sigs.k8s.io/controller-runtime/pkg/client/config"
@@ -45,6 +48,53 @@ type liveConfig struct {
 	resendMaxWait   time.Duration
 	retryAmbiguous  bool
 	giveUpAfter     time.Duration
+	// allowed limits whose events are sent, nil for no limit. A dry run
+	// uses it too.
+	allowed *lifecycle.RecipientDomains
+}
+
+// miloConnection is how the intake reaches Milo.
+type miloConnection struct {
+	config *rest.Config
+	scheme *runtime.Scheme
+	// users reads Users live, one get per lookup, so the address compared
+	// is the User's current one; the role grants get on users and nothing
+	// more.
+	users client.Client
+}
+
+// connectMilo loads the Milo kubeconfig and builds a client from it. It sends
+// no request. A nil mapper discovers Milo's resources on first use.
+func connectMilo(mapper meta.RESTMapper) (*miloConnection, error) {
+	config, err := k8sconfig.GetConfig()
+	if err != nil {
+		return nil, fmt.Errorf("loading the Milo kubeconfig: %w", err)
+	}
+	scheme := runtime.NewScheme()
+	if err := notificationmiloapiscomv1alpha1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	if err := iamv1alpha1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	users, err := client.New(config, client.Options{Scheme: scheme, Mapper: mapper})
+	if err != nil {
+		return nil, fmt.Errorf("creating the Milo client: %w", err)
+	}
+	return &miloConnection{config: config, scheme: scheme, users: users}, nil
+}
+
+// dryRunRecipients checks people against allowed in dry run, reading only
+// Users. The mapping is fixed because discovery ignores the context, so it
+// could outlast the dry run's limit on the read.
+func dryRunRecipients(allowed *lifecycle.RecipientDomains) (*lifecycle.MiloContacts, error) {
+	mapper := meta.NewDefaultRESTMapper([]schema.GroupVersion{iamv1alpha1.SchemeGroupVersion})
+	mapper.Add(iamv1alpha1.SchemeGroupVersion.WithKind("User"), meta.RESTScopeRoot)
+	milo, err := connectMilo(mapper)
+	if err != nil {
+		return nil, err
+	}
+	return &lifecycle.MiloContacts{Users: milo.users, Allowed: allowed}, nil
 }
 
 // setupLive connects to NATS, Milo and Resend and returns a processor that
@@ -116,24 +166,12 @@ func setupLive(
 		return fail(err)
 	}
 
-	restConfig, err := k8sconfig.GetConfig()
+	milo, err := connectMilo(nil)
 	if err != nil {
-		return fail(fmt.Errorf("loading the Milo kubeconfig: %w", err))
-	}
-	scheme := runtime.NewScheme()
-	if err := notificationmiloapiscomv1alpha1.AddToScheme(scheme); err != nil {
 		return fail(err)
 	}
-	if err := iamv1alpha1.AddToScheme(scheme); err != nil {
-		return fail(err)
-	}
-	// Users are read live, one get per lookup, so the address compared is
-	// the User's current one; the role grants get on users and nothing more.
-	users, err := client.New(restConfig, client.Options{Scheme: scheme})
-	if err != nil {
-		return fail(fmt.Errorf("creating the Milo client: %w", err))
-	}
-	contactCache, err := cache.New(restConfig, cache.Options{Scheme: scheme, DefaultTransform: lifecycle.TrimContact})
+	contactCache, err := cache.New(milo.config,
+		cache.Options{Scheme: milo.scheme, DefaultTransform: lifecycle.TrimContact})
 	if err != nil {
 		return fail(fmt.Errorf("creating the Contact cache: %w", err))
 	}
@@ -170,15 +208,28 @@ func setupLive(
 		log.Info("Resend event definitions differ from the catalog and were left unchanged", "events", drift)
 	}
 
+	ledger := &lifecycle.Ledger{Sent: sent, Messages: messages}
+	processor = newLiveProcessor(cfg, ledger, contactCache, milo.users, sender, metrics, logIDs)
+	return processor, nc.IsConnected, cleanup, nil
+}
+
+// newLiveProcessor is the sending processor, built from connections already
+// made.
+func newLiveProcessor(
+	cfg liveConfig, ledger *lifecycle.Ledger, contacts, users client.Reader, sender *lifecycle.ResendSender,
+	metrics *lifecycle.SendMetrics, logIDs *lifecycle.LogIDs,
+) *lifecycle.Processor {
 	return &lifecycle.Processor{
-		Ledger:         &lifecycle.Ledger{Sent: sent, Messages: messages},
-		Sender:         sender,
-		Contacts:       &lifecycle.MiloContacts{Reader: contactCache, Users: users, Resend: sender},
+		Ledger: ledger,
+		Sender: sender,
+		Contacts: &lifecycle.MiloContacts{
+			Reader: contacts, Users: users, Resend: sender, Allowed: cfg.allowed,
+		},
 		Metrics:        metrics,
 		LogIDs:         logIDs,
 		RetryAmbiguous: cfg.retryAmbiguous,
 		GiveUpAfter:    cfg.giveUpAfter,
-	}, nc.IsConnected, cleanup, nil
+	}
 }
 
 // checkSentBucket refuses a sent bucket that could forget a send: one with a
