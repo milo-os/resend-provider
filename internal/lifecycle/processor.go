@@ -56,6 +56,9 @@ const (
 	OutcomeGaveUpAgain       Outcome = "gave_up_again"
 	OutcomeLedgerUnavailable Outcome = "ledger_unavailable"
 	OutcomeLookupError       Outcome = "lookup_error"
+	// OutcomeParkedLookupError is a parked call whose person couldn't be
+	// looked up in a sweep. It is counted every sweep until they can be.
+	OutcomeParkedLookupError Outcome = "parked_lookup_error"
 )
 
 // HTTPStatus is the answer an outcome asks for. RudderStack retries 5xx and
@@ -133,7 +136,7 @@ type SendMetrics struct {
 	Untracked prometheus.Counter
 	// Parked is how many calls were parked at the last sweep.
 	Parked prometheus.Gauge
-	// ParkedLastSweep is when a sweep of the parked calls last succeeded.
+	// ParkedLastSweep is when a sweep of the parked calls last worked.
 	ParkedLastSweep prometheus.Gauge
 }
 
@@ -168,7 +171,7 @@ func NewSendMetrics(reg prometheus.Registerer) *SendMetrics {
 	})
 	m.ParkedLastSweep = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "resend_provider_lifecycle_parked_last_sweep_timestamp_seconds",
-		Help: "When a sweep of the parked calls last fully succeeded, or when sweeping started. Zero in dry run.",
+		Help: "When a sweep of the parked calls last worked, or when sweeping started. Zero in dry run.",
 	})
 	reg.MustRegister(m.Outcomes, m.Misses, m.MarkFailed, m.GaveUp, m.Untracked, m.Parked, m.ParkedLastSweep)
 	// Start the misses at zero, so an alert on them has a series to read.

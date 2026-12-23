@@ -43,7 +43,7 @@ user, to the line that parked it.
 | `resend_provider_lifecycle_requests_total` | `code` |
 | `resend_provider_lifecycle_calls_total` | `type`, `result` (`mapped`, `ignored`, `anonymous`) |
 | `resend_provider_lifecycle_events_total` | `event`, `dry_run` |
-| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` (`recipient_not_allowed` for a person outside the recipient limit) |
+| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` (`recipient_not_allowed` for a person outside the recipient limit, `parked_lookup_error` for a [parked](#parking) person who can't be looked up) |
 | `resend_provider_lifecycle_misses_total` | `reason` (`stale_claim`, `ambiguous`, `rejected`, `invalid`, `release_failed`, `gave_up`, `parked_expired`) |
 | `resend_provider_lifecycle_gave_up_total` | `outcome` that kept failing |
 | `resend_provider_lifecycle_retries_untracked_total` | |
@@ -198,15 +198,26 @@ Besides the misses, alert on:
 - `resend_provider_lifecycle_parked > 8000`;
 - `time() - resend_provider_lifecycle_parked_last_sweep_timestamp_seconds > 900`,
   only where `DRY_RUN` is `false`, since a dry run never sweeps and reports 0;
-- the bucket's stream, `KV_lifecycle-parked`, passing 80% of its bytes.
+- the bucket's stream, `KV_lifecycle-parked`, passing 80% of its bytes;
+- `increase(resend_provider_lifecycle_send_outcomes_total{outcome="parked_lookup_error"}[10m]) > 0`,
+  summed, for 30 minutes: someone who is ready can't be looked up. It stays on
+  until they are sent or their call expires.
 
-The last sweep's time starts when the intake does and moves only when a sweep
-fully succeeds. It stands still when a sweep can't list the parked calls or
-Milo's Contacts, read a User or a Resend contact, send, use the ledger or
-remove an entry, because events may then be waiting unseen. Each sweep
-with parked calls lists one Contact live, since the cache hides a failing Milo.
-One person whose reads keep failing also holds the time back, until they are
-sent or their entry expires.
+The last sweep's time starts when the intake does and moves when a sweep works.
+It stands still, because events may then be waiting unseen, when:
+
+- NATS fails: the parked calls can't be listed, the ledger can't be used, or an
+  entry can't be removed;
+- the live read of Milo fails. Each sweep with parked calls lists one Contact
+  live, since the cache hides a failing Milo;
+- no attempt succeeded, and Resend refused or limited a send, or two or more
+  people couldn't be looked up.
+
+One person whose User or Resend contact can't be read doesn't hold it back,
+even when nobody else is waiting. They count as `parked_lookup_error` in every
+sweep instead, which also shows an outage of Resend while only one person
+waits. Two or more such people do hold it back whenever nobody else is sent, so
+its alert can then stay on until they are sent or expire.
 
 Restoring `lifecycle-sent` from a backup older than `lifecycle-parked` can
 send an event twice, because an entry can outlive the record that it was

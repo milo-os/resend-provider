@@ -59,9 +59,9 @@ func (p *Processor) sweepParked(ctx context.Context, log logr.Logger, started ti
 	}
 }
 
-// trySweep reports whether everything the sweep needed worked: when NATS,
-// Milo or Resend fails, events can wait with nothing else to show it. Running
-// out of time with sends left still counts as working.
+// trySweep reports whether the sweep worked: when NATS, Milo or Resend fails,
+// events can wait with nothing else to show it. See sendTally for what counts.
+// Running out of time with sends left still counts as working.
 func (p *Processor) trySweep(ctx context.Context, log logr.Logger, started time.Time) bool {
 	entries, err := p.Parked.List(ctx)
 	if err != nil {
@@ -80,21 +80,41 @@ func (p *Processor) trySweep(ctx context.Context, log logr.Logger, started time.
 		log.Info("Failed to list the people who are ready", "reason", lookupErrorReason(err))
 		return false
 	}
-	keep, ok := p.sendParked(ctx, log, entries, users)
+	keep, tally := p.sendParked(ctx, log, entries, users)
+	ok := tally.worked()
 	if p.now().Sub(started) >= parkedWarmUp {
 		ok = p.expireParked(ctx, log, entries, keep) && ok
 	}
 	return ok && ctx.Err() == nil
 }
 
+// sendTally is how a sweep's sends went.
+type sendTally struct {
+	// storeFailed means NATS failed.
+	storeFailed bool
+	// succeeded means at least one entry was settled.
+	succeeded bool
+	// sendFailed means Resend refused or limited a send.
+	sendFailed bool
+	// readsFailed is how many people couldn't be looked up.
+	readsFailed int
+}
+
+// worked is false if the store failed, or if no attempt succeeded and the
+// cause looks shared. One person whose reads fail never makes it false: once
+// everyone else is sent they are the only one tried, in every sweep until
+// they expire. OutcomeParkedLookupError shows them instead.
+func (t sendTally) worked() bool {
+	return !t.storeFailed && (t.succeeded || !t.sendFailed && t.readsFailed < 2)
+}
+
 // sendParked sends the entries of users. An entry holds no user ID, so each
 // user's possible keys are looked for among the entries. It returns the keys
 // that must not expire in this sweep: those it is done with, and those of
-// ready people it didn't get to try. ok is false if NATS, Milo or Resend
-// failed.
+// ready people it didn't get to try.
 func (p *Processor) sendParked(
 	ctx context.Context, log logr.Logger, entries []ParkedEntry, users []string,
-) (keep map[string]bool, ok bool) {
+) (keep map[string]bool, tally sendTally) {
 	byKey := make(map[string]int, len(entries))
 	for i, entry := range entries {
 		// Without a track there is nothing to send; the entry expires.
@@ -102,7 +122,7 @@ func (p *Processor) sendParked(
 			byKey[entry.Key] = i
 		}
 	}
-	keep, ok = map[string]bool{}, true
+	keep = map[string]bool{}
 	parked := map[string][]int{}
 	for _, user := range users {
 		for track := range tracks {
@@ -112,7 +132,7 @@ func (p *Processor) sendParked(
 			}
 			key := SendKey(user, plan.Event, plan.DedupKey)
 			// Two tracks can share a key.
-			if i, found := byKey[key]; found && !keep[key] {
+			if i, ok := byKey[key]; ok && !keep[key] {
 				keep[key] = true
 				parked[user] = append(parked[user], i)
 			}
@@ -123,25 +143,39 @@ func (p *Processor) sendParked(
 	// In random order, so people who are stuck can't hold up the rest.
 	rand.Shuffle(len(users), func(i, j int) { users[i], users[j] = users[j], users[i] })
 	for _, user := range users {
+		readFailed := false
 		for _, i := range parked[user] {
 			if ctx.Err() != nil || p.now().Sub(began) >= parkedSendBudget {
-				return keep, ok
+				return keep, tally
 			}
 			switch p.processParked(ctx, log, entries[i], user) {
 			case OutcomeSent, OutcomeDuplicate, OutcomeRecipientNotAllowed, OutcomeStaleClaim, OutcomeAmbiguous,
 				OutcomeRejected, OutcomeInvalid:
-				ok = p.removeParked(ctx, log, entries[i]) && ok
-			case OutcomeRateLimited, OutcomeLedgerUnavailable:
-				return keep, false
-			case OutcomeLookupError, OutcomeNotSent:
-				ok = false
+				tally.succeeded = true
+				if !p.removeParked(ctx, log, entries[i]) {
+					tally.storeFailed = true
+				}
+			case OutcomeRateLimited:
+				tally.sendFailed = true
+				return keep, tally
+			case OutcomeLedgerUnavailable:
+				tally.storeFailed = true
+				return keep, tally
+			case OutcomeNotSent:
+				tally.sendFailed = true
+				delete(keep, entries[i].Key)
+			case OutcomeParkedLookupError:
+				if !readFailed {
+					readFailed = true
+					tally.readsFailed++
+				}
 				delete(keep, entries[i].Key)
 			default:
 				delete(keep, entries[i].Key)
 			}
 		}
 	}
-	return keep, ok
+	return keep, tally
 }
 
 // processParked runs a parked call through the same checks and claim as a
@@ -156,6 +190,10 @@ func (p *Processor) processParked(ctx context.Context, log logr.Logger, entry Pa
 	once := *p
 	once.RetryAmbiguous = false
 	outcome := once.process(callCtx, log, call, plan, err)
+	if outcome == OutcomeLookupError {
+		// Counted apart from live calls, so one person who stays stuck shows.
+		outcome = OutcomeParkedLookupError
+	}
 	if outcome != OutcomeAlreadyParked {
 		p.count(plan, outcome)
 	}

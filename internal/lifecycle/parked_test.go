@@ -482,8 +482,8 @@ func (failingKV) Create(context.Context, string, []byte, ...jetstream.KVCreateOp
 	return 0, errors.New("no responders")
 }
 
-// The last sweep's time stands still while anything a sweep needs is failing,
-// so the alert on its age fires, and moves again once it works.
+// The last sweep's time stands still while the store, the live Milo read or
+// every send fails, so the alert on its age fires, and moves again after.
 func TestParked_LastSweepMovesOnlyOnSuccess(t *testing.T) {
 	resendAnswers := func(status int) func(*harness) {
 		return func(h *harness) {
@@ -493,10 +493,7 @@ func TestParked_LastSweepMovesOnlyOnSuccess(t *testing.T) {
 		}
 	}
 	for name, fail := range map[string]func(*harness){
-		"listing ready people": func(h *harness) { h.processor.ReadyUsers = failingReady{} },
-		"looking a person up": func(h *harness) {
-			h.processor.Contacts = erroringLookup{err: errors.New("reading the user: unavailable")}
-		},
+		"listing ready people":    func(h *harness) { h.processor.ReadyUsers = failingReady{} },
 		"Resend refuses the key":  resendAnswers(http.StatusUnauthorized),
 		"Resend's rate limit":     resendAnswers(http.StatusTooManyRequests),
 		"claiming in the ledger":  func(h *harness) { h.processor.Ledger.Sent = failingKV{h.processor.Ledger.Sent} },
@@ -535,6 +532,94 @@ func TestParked_LastSweepMovesOnlyOnSuccess(t *testing.T) {
 			}
 		})
 	}
+}
+
+// stuckPeople fails to look up the people in stuck.
+type stuckPeople struct {
+	contacts
+	stuck []string
+}
+
+func (s stuckPeople) Lookup(ctx context.Context, user string) (string, bool, error) {
+	if slices.Contains(s.stuck, user) {
+		return "", false, errors.New("reading the user: unavailable")
+	}
+	return s.contacts.Lookup(ctx, user)
+}
+
+// One person who can't be looked up doesn't hold the last sweep's time back,
+// beside someone who is sent or left alone afterwards, but is counted in every
+// sweep. When nobody can be looked up, the time stands still.
+func TestParked_LastSweepWithPeopleWhoCannotBeLookedUp(t *testing.T) {
+	const other = "user-other"
+	ready := contacts{userID: "contact-1", other: "contact-2"}
+	setUp := func(t *testing.T, stuck ...string) (*harness, func() float64) {
+		h := newParkedHarness(t)
+		h.process(t, Call{Type: "track", Event: "Signed Up", UserID: other, MessageID: "m-other"})
+		h.expectParked(t, 2)
+		people := stuckPeople{contacts: ready, stuck: stuck}
+		h.processor.Contacts, h.processor.ReadyUsers = people, people
+		return h, func() float64 { return testutil.ToFloat64(h.metrics.ParkedLastSweep) }
+	}
+
+	t.Run("one, beside one who works", func(t *testing.T) {
+		h, lastSweep := setUp(t, other)
+		// The other person is sent in the first sweep, so the stuck one is
+		// alone in the rest.
+		for i := 1; i <= 3; i++ {
+			h.now = h.now.Add(time.Minute)
+			h.sweep()
+			if want := float64(h.now.Unix()); lastSweep() != want {
+				t.Fatalf("sweep %d left the time at %v, want %v", i, lastSweep(), want)
+			}
+			if got := h.outcomes(OutcomeParkedLookupError); got != float64(i) {
+				t.Fatalf("sweep %d: parked_lookup_error = %v, want %d", i, got, i)
+			}
+		}
+		h.expectParked(t, 1)
+		if h.resend.count() != 1 || h.outcomes(OutcomeLookupError) != 0 {
+			t.Fatalf("%d sends, lookup_error %v; want 1 and 0", h.resend.count(), h.outcomes(OutcomeLookupError))
+		}
+	})
+	t.Run("one, with several parked calls", func(t *testing.T) {
+		h, lastSweep := setUp(t, other)
+		h.approve(contacts{})
+		h.process(t, Call{Type: "track", Event: "Domain Added", UserID: other, MessageID: "m-3"})
+		people := stuckPeople{contacts: contacts{other: "contact-2"}, stuck: []string{other}}
+		h.processor.Contacts, h.processor.ReadyUsers = people, people
+		h.sweep()
+		if lastSweep() != float64(h.now.Unix()) {
+			t.Fatal("one person with two parked calls held the time back")
+		}
+	})
+	t.Run("nobody, but one send is refused", func(t *testing.T) {
+		h, lastSweep := setUp(t)
+		h.resend.mu.Lock()
+		h.resend.statuses = []int{http.StatusUnauthorized}
+		h.resend.mu.Unlock()
+		h.sweep()
+		h.expectParked(t, 1)
+		if lastSweep() != float64(h.now.Unix()) {
+			t.Fatal("one refused send held the time back though another went out")
+		}
+	})
+	t.Run("everyone", func(t *testing.T) {
+		h, lastSweep := setUp(t, userID, other)
+		h.sweep()
+		if lastSweep() != 0 {
+			t.Fatalf("the time moved to %v with nobody looked up", lastSweep())
+		}
+		h.expectParked(t, 2)
+		if got := h.outcomes(OutcomeParkedLookupError); got != 2 {
+			t.Fatalf("parked_lookup_error = %v, want 2", got)
+		}
+		h.approve(ready)
+		h.sweep()
+		h.expectParked(t, 0)
+		if lastSweep() != float64(h.now.Unix()) {
+			t.Fatal("the time stayed back once everyone was sent")
+		}
+	})
 }
 
 // A failure while expiring holds the last sweep's time too.
