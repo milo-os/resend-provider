@@ -18,6 +18,7 @@ func newGiveUpHarness(t *testing.T) *harness {
 	h := newHarness(t)
 	h.processor.GiveUpAfter = testGiveUpAfter
 	h.processor.Now = func() time.Time { return h.now }
+	h.processor.People = approved{}
 	return h
 }
 

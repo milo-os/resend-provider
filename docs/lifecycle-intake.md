@@ -33,8 +33,8 @@ the first 12 hex characters of an HMAC-SHA256 keyed with
 and the `Authorization` header and the body are never logged. The logger also
 redacts any email address. Rotating the log key only breaks correlation of
 log lines across the change. `parkedIdHash` is the same kind of hash of the
-event's ledger key: it links a parked call's expiry, which can't name the
-user, to the line that parked it.
+event's ledger key: it links the line that ends a parked call to the line that
+parked it.
 
 ## Metrics
 
@@ -43,7 +43,7 @@ user, to the line that parked it.
 | `resend_provider_lifecycle_requests_total` | `code` |
 | `resend_provider_lifecycle_calls_total` | `type`, `result` (`mapped`, `ignored`, `anonymous`) |
 | `resend_provider_lifecycle_events_total` | `event`, `dry_run` |
-| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` (`recipient_not_allowed` for a person outside the recipient limit, `parked_lookup_error` for a [parked](#parking) person who can't be looked up) |
+| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` (`recipient_not_allowed` for a person outside the recipient limit, `parked_lookup_error` for a [parked](#parking) person who can't be looked up; `parked_expired`, `parked_not_approved` and `parked_user_deleted` for a parked call that ends unsent) |
 | `resend_provider_lifecycle_misses_total` | `reason` (`stale_claim`, `ambiguous`, `rejected`, `invalid`, `release_failed`, `gave_up`, `parked_expired`) |
 | `resend_provider_lifecycle_gave_up_total` | `outcome` that kept failing |
 | `resend_provider_lifecycle_retries_untracked_total` | |
@@ -174,14 +174,29 @@ the `lifecycle-parked` bucket and answered 200. Every minute the intake looks
 for parked people who now have one, and sends through the same checks as a
 live call, including the recipient limit and the sent ledger.
 
-- **What is stored:** a hash of the person, event and dedup key, the
-  RudderStack track name, and when the call was first parked. No user ID,
+- **What is stored:** under a hash of the person, event and dedup key, the user
+  ID, the RudderStack track name, and when the call was first parked. No
   message ID or address. Repeated calls for an event share one entry.
-- **14 days:** a call still parked then is dropped and counted as
-  `misses{reason="parked_expired"}`, which fires the misses alert. Nothing
-  expires in the first 5 minutes after a start, so Prometheus sees the count
-  rise. Milo never gives a rejected or never-approved User a Contact, so their
-  sign-ups end here too: a `parked_expired` miss isn't always a fault.
+- **14 days:** a call still parked then is dropped. Nothing expires in the first
+  5 minutes after a start, so Prometheus sees the count rise.
+- **Unsent endings:** only a loss counts as a miss and fires the misses alert.
+  Each is a `send_outcomes_total` outcome:
+
+  | Outcome | When | Miss |
+  |---|---|---|
+  | `parked_user_deleted` | The User was deleted. Dropped once a sweep sees it | No |
+  | `parked_not_approved` | 14 days passed, and Milo shows the person was never approved: Pending or Rejected | No |
+  | `parked_expired` | 14 days passed, and the person was approved or suspended, or Milo couldn't tell | Yes |
+
+- **Rejected people** wait the 14 days, since Milo lets a rejected person be
+  approved later.
+- **How that is read:** live from Milo, never from a cache, and a failed read
+  never counts as deleted or not approved. The state comes from the User's
+  PlatformAccess, because the User's own status can lag. Someone approved and
+  later rejected counts as a loss if Milo's approval email was due to them. It
+  isn't when their address was never verified.
+- **Deleted Users** are looked for among up to 100 parked calls a sweep, chosen
+  at random, so with more parked it can take longer than a minute.
 - **Unclear sends:** a parked send that may or may not have happened counts as
   sent and as a miss, even with `--retry-ambiguous-sends` on, since Resend
   keeps an `Idempotency-Key` for only 24 hours.
@@ -419,11 +434,13 @@ It can't tell that step 15 was missed.
 
 11. **Milo role:** apply `lifecycle-intake/milo-rbac` to Milo and bind the
     ClusterRole `email-provider-resend-lifecycle-intake` (get, list and watch
-    on `contacts`, and get on `users`, nothing more) to the Milo certificate's
-    identity with a ClusterRoleBinding, since the cache watches every
-    namespace. Users are read one at a time, never listed or watched, to
-    match a Contact to the User's current address. The intake holds no
-    address: the cache keeps a hash, and nothing logs or counts one.
+    on `contacts`, and get on `users` and `platformaccesses`, nothing more) to
+    the Milo certificate's identity with a ClusterRoleBinding, since the cache
+    watches every namespace. Users are read one at a time, never listed or
+    watched, to match a Contact to the User's current address. Without
+    `platformaccesses`, every call parked for 14 days counts as lost unless
+    its User was deleted. The intake holds no address: the cache keeps a hash,
+    and nothing logs or counts one.
 
 12. **Resend key:** add `RESEND_API_KEY` to the `lifecycle-intake` Secret.
 

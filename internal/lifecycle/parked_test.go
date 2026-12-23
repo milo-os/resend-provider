@@ -69,7 +69,7 @@ func (h *harness) restart(t *testing.T) {
 	h.processor = &Processor{
 		Ledger:   &Ledger{Sent: old.Ledger.Sent, Messages: old.Ledger.Messages, Now: old.Ledger.Now},
 		Sender:   old.Sender,
-		Contacts: old.Contacts, ReadyUsers: old.ReadyUsers, Parked: parked,
+		Contacts: old.Contacts, ReadyUsers: old.ReadyUsers, People: old.People, Parked: parked,
 		Metrics: old.Metrics, LogIDs: old.LogIDs, GiveUpAfter: old.GiveUpAfter, Now: old.Now,
 	}
 }
@@ -126,24 +126,26 @@ func TestParked_RepeatedCallsShareOneEntry(t *testing.T) {
 	}
 }
 
-func TestParked_StoresNoPersonalData(t *testing.T) {
+func TestParked_StoresOnlyTheUserID(t *testing.T) {
 	h := newParkedHarness(t)
 	entry, err := h.processor.Parked.kv.Get(context.Background(), signUpKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var value map[string]any
-	if err := json.Unmarshal(entry.Value(), &value); err != nil || len(value) != 2 || value["track"] != "Signed Up" ||
-		value["at"] == nil {
-		t.Fatalf("the value is %s, want only the track and the time", entry.Value())
+	if err := json.Unmarshal(entry.Value(), &value); err != nil || len(value) != 3 || value["user"] != userID ||
+		value["track"] != "Signed Up" || value["at"] == nil {
+		t.Fatalf("the value is %s, want only the user ID, the track and the time", entry.Value())
 	}
-	for _, secret := range []string{userID, messageID, "@"} {
-		if strings.Contains(entry.Key()+string(entry.Value()), secret) || strings.Contains(h.logs.String(), secret) {
-			t.Fatalf("%q was stored or logged", secret)
+	for _, secret := range []string{messageID, "@"} {
+		if strings.Contains(entry.Key()+string(entry.Value()), secret) {
+			t.Fatalf("%q was stored", secret)
 		}
 	}
-	if strings.Contains(h.logs.String(), signUpKey) {
-		t.Fatal("the key was logged")
+	for _, secret := range []string{userID, messageID, "@", signUpKey} {
+		if strings.Contains(h.logs.String(), secret) {
+			t.Fatalf("%q was logged", secret)
+		}
 	}
 }
 
@@ -234,7 +236,7 @@ func TestParked_DirectSendWhileParked(t *testing.T) {
 }
 
 func TestParked_Expiry(t *testing.T) {
-	expired := func(h *harness) float64 { return h.misses(missParkedExpired) }
+	expired := func(h *harness) float64 { return h.misses(OutcomeParkedExpired) }
 
 	t.Run("counted once after 14 days", func(t *testing.T) {
 		h := newParkedHarness(t)
@@ -257,7 +259,7 @@ func TestParked_Expiry(t *testing.T) {
 		// The expiry can be traced to the line that parked the call.
 		id := `"parkedIdHash"="` + h.processor.LogIDs.ID(signUpKey) + `"`
 		for line := range strings.Lines(h.logs.String()) {
-			if (strings.Contains(line, "Parked a call") || strings.Contains(line, "expired")) && !strings.Contains(line, id) {
+			if (strings.Contains(line, "Parked a call") || strings.Contains(line, "Dropped a parked")) && !strings.Contains(line, id) {
 				t.Fatalf("no %s in %s", id, line)
 			}
 		}
@@ -306,6 +308,239 @@ func TestParked_Expiry(t *testing.T) {
 			t.Fatalf("%v expired, %d sends; want 1 and 0", expired(h), h.resend.count())
 		}
 	})
+}
+
+// approved is Milo for people who exist and were approved.
+type approved struct{}
+
+func (approved) UserDeleted(context.Context, string) (bool, error)   { return false, nil }
+func (approved) NeverApproved(context.Context, string) (bool, error) { return false, nil }
+
+// expectEnded fails unless exactly one parked call ended, as outcome, and it
+// counts as lost only if it is a loss.
+func (h *harness) expectEnded(t *testing.T, outcome Outcome) {
+	t.Helper()
+	h.expectParked(t, 0)
+	for _, o := range []Outcome{OutcomeParkedExpired, OutcomeParkedNotApproved, OutcomeParkedUserDeleted} {
+		want := 0.0
+		if o == outcome {
+			want = 1
+		}
+		if got := h.outcomes(o); got != want {
+			t.Errorf("outcomes{%s} = %v, want %v", o, got, want)
+		}
+	}
+	want := 0.0
+	if outcome == OutcomeParkedExpired {
+		want = 1
+	}
+	if got := testutil.ToFloat64(h.metrics.Misses.WithLabelValues("parked_expired")); got != want {
+		t.Errorf("misses{parked_expired} = %v, want %v", got, want)
+	}
+	if n := testutil.CollectAndCount(h.metrics.Misses); n != 7 {
+		t.Errorf("%d miss reasons, want 7: an expected ending must not be one", n)
+	}
+}
+
+// Only a deleted User ends a parked call before 14 days. At 14 days the call
+// is lost unless Milo shows that the person was never approved.
+func TestParked_Endings(t *testing.T) {
+	for name, tc := range map[string]struct {
+		milo  func(*MiloContacts)
+		after []client.Object
+		// early is whether the call ends in the first sweep that sees it.
+		early bool
+		want  Outcome
+	}{
+		"deleted":        {early: true, want: OutcomeParkedUserDeleted},
+		"being deleted":  {after: []client.Object{deletingUser()}, early: true, want: OutcomeParkedUserDeleted},
+		"rejected":       {after: inState("Rejected", "Rejected"), want: OutcomeParkedNotApproved},
+		"never approved": {after: inState("Pending", "Pending"), want: OutcomeParkedNotApproved},
+		"approved":       {after: inState("Approved", "Approved"), want: OutcomeParkedExpired},
+		"stale status":   {after: inState("Pending", "Approved"), want: OutcomeParkedExpired},
+		"unreadable user": {
+			after: inState("Pending", "Pending"),
+			milo:  func(m *MiloContacts) { m.Users = failingGet{m.Users, "User", errors.New("refused")} },
+			want:  OutcomeParkedExpired,
+		},
+		"unreadable access": {
+			after: inState("Pending", "Pending"),
+			milo:  func(m *MiloContacts) { m.Users = failingGet{m.Users, "PlatformAccess", errors.New("refused")} },
+			want:  OutcomeParkedExpired,
+		},
+		"misleading 404": {
+			after: inState("Pending", "Pending"),
+			milo:  func(m *MiloContacts) { m.Users = failingGet{m.Users, "User", pathNotFound} },
+			want:  OutcomeParkedExpired,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _ := newLimitHarness(t, "", miloUser(personAddress))
+			if got := h.process(t, personCall); got != OutcomeParked {
+				t.Fatalf("got %s, want parked", got)
+			}
+			after := newLookup(t, tc.after...)
+			if tc.milo != nil {
+				tc.milo(after)
+			}
+			h.processor.Contacts, h.processor.ReadyUsers, h.processor.People = after, after, after
+			h.now = h.now.Add(ParkedFor - time.Second)
+			h.sweep()
+			if !tc.early {
+				h.expectParked(t, 1)
+				h.now = h.now.Add(time.Second)
+				h.sweep()
+			}
+			h.sweep()
+			h.expectEnded(t, tc.want)
+			if h.resend.count() != 0 {
+				t.Error("an event was sent")
+			}
+		})
+	}
+}
+
+// A User deleted only by day 14 isn't a loss either.
+func TestParked_DeletedUserFoundAtExpiry(t *testing.T) {
+	h, _ := newLimitHarness(t, "", miloUser(personAddress))
+	h.process(t, personCall)
+	h.processor.People = newLookup(t)
+	h.now = h.now.Add(ParkedFor)
+	h.sweep()
+	h.expectEnded(t, OutcomeParkedUserDeleted)
+}
+
+// Someone rejected and approved later still gets the event.
+func TestParked_RejectedThenApprovedSends(t *testing.T) {
+	h, before := newLimitHarness(t, "", inState("Rejected", "Rejected")...)
+	if got := h.process(t, personCall); got != OutcomeParked {
+		t.Fatalf("got %s, want parked", got)
+	}
+	h.sweep()
+	h.expectParked(t, 1)
+	after := newLookup(t, append(inState("Approved", "Approved"),
+		milocontact("milo-system", "user-person", personAddress, "resend-1"))...)
+	after.Resend = before.Resend
+	h.processor.Contacts, h.processor.ReadyUsers, h.processor.People = after, after, after
+	h.sweep()
+	h.expectParked(t, 0)
+	if h.resend.count() != 1 {
+		t.Fatalf("sent %d times, want 1", h.resend.count())
+	}
+}
+
+// An entry without a user ID, written before entries held one, still sends and
+// expires as a loss.
+func TestParked_EntryWithoutAUserID(t *testing.T) {
+	park := func(t *testing.T) *harness {
+		h := newGiveUpHarness(t)
+		h.approve(contacts{})
+		// Milo would call anyone deleted.
+		h.processor.People = newLookup(t)
+		value := fmt.Sprintf(`{"track":"Signed Up","at":%q}`, h.now.UTC().Format(time.RFC3339Nano))
+		if _, err := h.processor.Parked.kv.Put(context.Background(), signUpKey, []byte(value)); err != nil {
+			t.Fatal(err)
+		}
+		h.sweep()
+		h.expectParked(t, 1)
+		return h
+	}
+	t.Run("sends", func(t *testing.T) {
+		h := park(t)
+		h.approve(contacts{userID: "contact-1"})
+		h.sweep()
+		h.expectParked(t, 0)
+		if h.resend.count() != 1 {
+			t.Fatalf("sent %d times, want 1", h.resend.count())
+		}
+	})
+	t.Run("expires", func(t *testing.T) {
+		h := park(t)
+		h.now = h.now.Add(ParkedFor)
+		h.sweep()
+		h.expectEnded(t, OutcomeParkedExpired)
+	})
+}
+
+// deletedPeople has every User deleted, and calls onCheck at each check.
+type deletedPeople struct {
+	approved
+	onCheck func() error
+}
+
+func (d deletedPeople) UserDeleted(context.Context, string) (bool, error) {
+	if err := d.onCheck(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// A read cut short by a shutdown isn't an unreadable state: nothing is counted
+// and the call stays for the next start.
+func TestParked_ShutdownDuringTheReadCountsNothing(t *testing.T) {
+	h := newParkedHarness(t)
+	h.now = h.now.Add(ParkedFor)
+	ctx, cancel := context.WithCancel(context.Background())
+	h.processor.People = deletedPeople{onCheck: func() error { cancel(); return ctx.Err() }}
+	if !h.processor.expireParked(ctx, h.log, h.parked(t), nil) {
+		t.Fatal("a read cut short was reported as a NATS failure")
+	}
+	h.expectParked(t, 1)
+	if h.misses(OutcomeParkedExpired) != 0 {
+		t.Fatal("a read cut short was counted as a loss")
+	}
+}
+
+// A deleted User's call that was sent, or is being sent, isn't counted.
+func TestParked_DeletedUserWithAClaim(t *testing.T) {
+	h := newParkedHarness(t)
+	h.processor.People = deletedPeople{onCheck: func() error { return nil }}
+	ctx := context.Background()
+	claim, _, err := h.processor.Ledger.Claim(ctx, signUpKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.sweep()
+	h.expectParked(t, 1)
+	if err := h.processor.Ledger.MarkSent(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	h.sweep()
+	h.expectParked(t, 0)
+	if h.outcomes(OutcomeParkedUserDeleted) != 0 {
+		t.Fatal("a sent call was counted as never sent")
+	}
+}
+
+// Each sweep checks a limited number of Users, and stops at a failed read,
+// which neither ends a call nor holds the last sweep's time.
+func TestParked_DeletedChecksAreLimited(t *testing.T) {
+	h := newParkedHarness(t)
+	checks := 0
+	failing := errors.New("refused")
+	h.processor.People = deletedPeople{onCheck: func() error { checks++; return failing }}
+	entries := make([]ParkedEntry, maxDeletedChecks+50)
+	for i := range entries {
+		entries[i] = ParkedEntry{Key: fmt.Sprint("k", i), User: "someone", Track: "Signed Up", At: h.now}
+	}
+	if !h.processor.dropDeleted(context.Background(), h.log, entries, nil) || checks != 1 {
+		t.Fatalf("%d checks after a failed read, want 1", checks)
+	}
+	h.sweep()
+	h.expectParked(t, 1)
+	if testutil.ToFloat64(h.metrics.ParkedLastSweep) != float64(h.now.Unix()) {
+		t.Fatal("a failed check held the last sweep's time")
+	}
+	line := `"Failed to check whether a parked call's User was deleted" "parkedIdHash"="` +
+		h.processor.LogIDs.ID(signUpKey) + `" "reason"="request failed"`
+	if !strings.Contains(h.logs.String(), line) {
+		t.Fatalf("no %s in:\n%s", line, h.logs.String())
+	}
+	checks, failing = 0, nil
+	h.processor.dropDeleted(context.Background(), h.log, entries, nil)
+	if checks != maxDeletedChecks {
+		t.Fatalf("%d checks, want %d", checks, maxDeletedChecks)
+	}
 }
 
 // With no room, by entries or by bytes, a call is retried and then given up
@@ -366,7 +601,7 @@ func TestParked_RemoveLeavesANewerEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.expectParked(t, 0)
-	if added, err := h.processor.Parked.Park(ctx, old.Key, old.Track, h.now); err != nil || !added {
+	if added, err := h.processor.Parked.Park(ctx, old.Key, old.User, old.Track, h.now); err != nil || !added {
 		t.Fatalf("parking again: %v, %v", added, err)
 	}
 	if err := h.processor.Parked.Remove(ctx, old); err != nil {
@@ -434,13 +669,13 @@ func TestParked_ReadyButUntriedDoesNotExpire(t *testing.T) {
 	h.resend.mu.Unlock()
 	h.sweep()
 	h.expectParked(t, 2)
-	if h.misses(missParkedExpired) != 1 {
-		t.Fatalf("misses{parked_expired} = %v, want 1 for the person never approved", h.misses(missParkedExpired))
+	if h.misses(OutcomeParkedExpired) != 1 {
+		t.Fatalf("misses{parked_expired} = %v, want 1 for the person never approved", h.misses(OutcomeParkedExpired))
 	}
 	h.sweep()
 	h.expectParked(t, 0)
-	if h.resend.count() != 2 || h.misses(missParkedExpired) != 1 {
-		t.Fatalf("%d sends, %v expired; want 2 and 1", h.resend.count(), h.misses(missParkedExpired))
+	if h.resend.count() != 2 || h.misses(OutcomeParkedExpired) != 1 {
+		t.Fatalf("%d sends, %v expired; want 2 and 1", h.resend.count(), h.misses(OutcomeParkedExpired))
 	}
 }
 
@@ -631,7 +866,7 @@ func TestParked_LastSweepHeldByAFailedExpiry(t *testing.T) {
 	if got := testutil.ToFloat64(h.metrics.ParkedLastSweep); got != 0 {
 		t.Fatalf("a failed expiry moved the time to %v", got)
 	}
-	if h.misses(missParkedExpired) != 1 {
+	if h.misses(OutcomeParkedExpired) != 1 {
 		t.Fatal("the expiry was not counted")
 	}
 }

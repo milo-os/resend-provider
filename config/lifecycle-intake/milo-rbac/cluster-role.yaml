@@ -7,7 +7,9 @@ rules:
     resources: ["contacts"]
     verbs: ["get", "list", "watch"]
   # Each lookup reads the User live, to match the Contact with the User's
-  # current address. Get only: the intake never lists or watches Users.
+  # current address. When a parked call ends, the User and its PlatformAccess
+  # show whether that is a loss. Get only: the intake never lists or watches
+  # them.
   - apiGroups: ["iam.miloapis.com"]
-    resources: ["users"]
+    resources: ["users", "platformaccesses"]
     verbs: ["get"]

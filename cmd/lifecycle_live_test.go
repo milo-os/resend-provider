@@ -174,6 +174,11 @@ func TestNewLiveProcessorAppliesTheRecipientLimit(t *testing.T) {
 			if users, err := processor.ReadyUsers.ReadyUsers(t.Context()); err != nil || len(users) != 0 {
 				t.Fatalf("ReadyUsers = %v, %v; want no one", users, err)
 			}
+			for user, want := range map[string]bool{"user-1": false, "user-2": true} {
+				if deleted, err := processor.People.UserDeleted(t.Context(), user); err != nil || deleted != want {
+					t.Fatalf("UserDeleted(%s) = %v, %v; want %v", user, deleted, err, want)
+				}
+			}
 		})
 	}
 }

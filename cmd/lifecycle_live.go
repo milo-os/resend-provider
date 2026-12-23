@@ -58,9 +58,8 @@ type liveConfig struct {
 type miloConnection struct {
 	config *rest.Config
 	scheme *runtime.Scheme
-	// users reads Users live, one get per lookup, so the address compared
-	// is the User's current one; the role grants get on users and nothing
-	// more.
+	// users reads Users and their PlatformAccess live, one get at a time, so
+	// the address and state are current; the role grants only get on them.
 	users client.Client
 }
 
@@ -251,6 +250,7 @@ func newLiveProcessor(
 		Contacts:       people,
 		Parked:         parked,
 		ReadyUsers:     people,
+		People:         people,
 		Metrics:        metrics,
 		LogIDs:         logIDs,
 		RetryAmbiguous: cfg.retryAmbiguous,

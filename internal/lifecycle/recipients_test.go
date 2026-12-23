@@ -147,7 +147,7 @@ func newLimitHarness(t *testing.T, allowed string, objs ...client.Object) (*harn
 	if allowed != "" {
 		lookup.Allowed = mustParse(t, allowed)
 	}
-	h.processor.Contacts, h.processor.ReadyUsers = lookup, lookup
+	h.processor.Contacts, h.processor.ReadyUsers, h.processor.People = lookup, lookup, lookup
 	return h, lookup
 }
 
@@ -170,7 +170,7 @@ func (h *harness) expectNoTrace(t *testing.T) {
 		}
 	}
 	for _, reason := range []Outcome{OutcomeStaleClaim, OutcomeAmbiguous, OutcomeRejected, OutcomeInvalid,
-		missReleaseFailed, OutcomeGaveUp, missParkedExpired} {
+		missReleaseFailed, OutcomeGaveUp, OutcomeParkedExpired} {
 		if got := h.misses(reason); got != 0 {
 			t.Errorf("misses{%s} = %v, want 0", reason, got)
 		}

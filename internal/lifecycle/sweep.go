@@ -20,17 +20,27 @@ const (
 	// raised before Prometheus first reads it shows no increase, so the
 	// misses alert would never fire.
 	parkedWarmUp = 5 * time.Minute
+	// maxDeletedChecks and deletedCheckBudget bound a sweep's search for
+	// deleted Users: each check is a live read of Milo.
+	maxDeletedChecks   = 100
+	deletedCheckBudget = 20 * time.Second
 )
-
-// missParkedExpired is the miss reason for a parked call whose person never
-// became ready.
-const missParkedExpired = "parked_expired"
 
 // ReadyUsers lists people whose parked calls may be ready to send.
 type ReadyUsers interface {
 	// ReadyUsers returns user IDs that are worth looking up. Contacts.Lookup
 	// still decides.
 	ReadyUsers(ctx context.Context) ([]string, error)
+}
+
+// People reads what became of a person from Milo, live. An error means it
+// can't be told, never that they were deleted or not approved.
+type People interface {
+	// UserDeleted reports whether the User is gone for good.
+	UserDeleted(ctx context.Context, userID string) (bool, error)
+	// NeverApproved reports whether Milo shows that the User has not been
+	// approved, now or before.
+	NeverApproved(ctx context.Context, userID string) (bool, error)
 }
 
 // RunParked sends and expires parked calls, now and every minute, until ctx
@@ -85,6 +95,7 @@ func (p *Processor) trySweep(ctx context.Context, log logr.Logger, started time.
 	if p.now().Sub(started) >= parkedWarmUp {
 		ok = p.expireParked(ctx, log, entries, keep) && ok
 	}
+	ok = p.dropDeleted(ctx, log, entries, keep) && ok
 	return ok && ctx.Err() == nil
 }
 
@@ -108,8 +119,8 @@ func (t sendTally) worked() bool {
 	return !t.storeFailed && (t.succeeded || !t.sendFailed && t.readsFailed < 2)
 }
 
-// sendParked sends the entries of users. An entry holds no user ID, so each
-// user's possible keys are looked for among the entries. It returns the keys
+// sendParked sends the entries of users. Each user's possible keys are looked
+// for among the entries, so one without a user ID is found too. It returns the keys
 // that must not expire in this sweep: those it is done with, and those of
 // ready people it didn't get to try.
 func (p *Processor) sendParked(
@@ -200,8 +211,8 @@ func (p *Processor) processParked(ctx context.Context, log logr.Logger, entry Pa
 	return outcome
 }
 
-// expireParked counts and removes entries parked for longer than ParkedFor,
-// except those in keep. It reports whether NATS worked.
+// expireParked ends entries parked for longer than ParkedFor, except those in
+// keep. It reports whether NATS worked.
 func (p *Processor) expireParked(
 	ctx context.Context, log logr.Logger, entries []ParkedEntry, keep map[string]bool,
 ) bool {
@@ -209,32 +220,105 @@ func (p *Processor) expireParked(
 	ctx, cancel := context.WithTimeout(ctx, parkedExpiryBudget)
 	defer cancel()
 	for _, entry := range entries {
+		if keep[entry.Key] || !p.expired(entry) {
+			continue
+		}
+		outcome := p.expiryOutcome(ctx, log, entry)
+		// A read cut short by the budget or a shutdown says nothing about
+		// the person; the next sweep asks again.
 		if ctx.Err() != nil {
 			return ok
 		}
-		if keep[entry.Key] || p.now().Sub(entry.At) < ParkedFor {
-			continue
-		}
-		sent, inFlight, err := p.Ledger.Peek(ctx, entry.Key)
-		if err != nil {
-			log.Error(err, "Failed to check a parked call before expiring it")
-			ok = false
-			continue
-		}
-		if inFlight {
-			continue
-		}
-		if !sent {
-			// Counted before it is removed: a failed removal counts it
-			// again, but no loss goes uncounted.
-			plan, _ := PlanCall(Call{Type: callTrack, Event: entry.Track})
-			log.Info("A parked call expired; counting it as missed", "event", plan.Event,
-				"parkedIdHash", p.LogIDs.ID(entry.Key), "parkedAt", entry.At)
-			p.Metrics.Misses.WithLabelValues(missParkedExpired).Inc()
-		}
-		ok = p.removeParked(ctx, log, entry) && ok
+		ok = p.endParked(ctx, log, entry, outcome) && ok
 	}
 	return ok
+}
+
+func (p *Processor) expired(entry ParkedEntry) bool {
+	return p.now().Sub(entry.At) >= ParkedFor
+}
+
+// expiryOutcome is a loss unless Milo shows otherwise.
+func (p *Processor) expiryOutcome(ctx context.Context, log logr.Logger, entry ParkedEntry) Outcome {
+	if entry.User == "" {
+		return OutcomeParkedExpired
+	}
+	deleted, err := p.People.UserDeleted(ctx, entry.User)
+	if err == nil && deleted {
+		return OutcomeParkedUserDeleted
+	}
+	neverApproved := false
+	if err == nil {
+		neverApproved, err = p.People.NeverApproved(ctx, entry.User)
+	}
+	if err != nil {
+		log.Info("Can't tell whether the person of an expiring call was approved; counting it as missed",
+			"parkedIdHash", p.LogIDs.ID(entry.Key), "reason", lookupErrorReason(err))
+		return OutcomeParkedExpired
+	}
+	if neverApproved {
+		return OutcomeParkedNotApproved
+	}
+	return OutcomeParkedExpired
+}
+
+// dropDeleted ends entries whose User was deleted, which frees their room.
+// Being rejected is no reason to: a rejected person can still be approved. It
+// reports whether NATS worked. A failed read of Milo ends it early and does
+// no harm, as the entries still expire.
+func (p *Processor) dropDeleted(
+	ctx context.Context, log logr.Logger, entries []ParkedEntry, keep map[string]bool,
+) bool {
+	ok := true
+	ctx, cancel := context.WithTimeout(ctx, deletedCheckBudget)
+	defer cancel()
+	checks := 0
+	// In random order, so every entry gets its turn when there are many.
+	for _, i := range rand.Perm(len(entries)) {
+		entry := entries[i]
+		if entry.User == "" || keep[entry.Key] || p.expired(entry) {
+			continue
+		}
+		if checks == maxDeletedChecks {
+			break
+		}
+		checks++
+		deleted, err := p.People.UserDeleted(ctx, entry.User)
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Info("Failed to check whether a parked call's User was deleted",
+					"parkedIdHash", p.LogIDs.ID(entry.Key), "reason", lookupErrorReason(err))
+			}
+			break
+		}
+		if deleted {
+			ok = p.endParked(ctx, log, entry, OutcomeParkedUserDeleted) && ok
+		}
+	}
+	return ok
+}
+
+// endParked counts an entry that will not be sent, and removes it. One the
+// ledger has as sent is only removed, and one being sent is left alone. It
+// reports whether NATS worked.
+func (p *Processor) endParked(ctx context.Context, log logr.Logger, entry ParkedEntry, outcome Outcome) bool {
+	sent, inFlight, err := p.Ledger.Peek(ctx, entry.Key)
+	if err != nil {
+		log.Error(err, "Failed to check a parked call before dropping it")
+		return false
+	}
+	if inFlight {
+		return true
+	}
+	if !sent {
+		// Counted before it is removed: a failed removal counts it again,
+		// but no loss goes uncounted.
+		plan, _ := PlanCall(Call{Type: callTrack, Event: entry.Track})
+		log.Info("Dropped a parked call", "event", plan.Event, "outcome", string(outcome),
+			"parkedIdHash", p.LogIDs.ID(entry.Key), "parkedAt", entry.At)
+		p.count(plan, outcome)
+	}
+	return p.removeParked(ctx, log, entry)
 }
 
 // removeParked reports whether the entry was removed.
