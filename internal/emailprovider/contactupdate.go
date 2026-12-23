@@ -201,3 +201,59 @@ func missingOptOuts(old, current []TopicSubscription) []TopicSubscription {
 	}
 	return optOuts
 }
+
+// CarryOptOuts gives the contact intoID every opt-out the contact fromID has
+// that it lacks: the unsubscribe flag and each topic opt-out. It never
+// subscribes or opts in. Call it just before deleting fromID: the person may
+// have unsubscribed from mail sent to the old address after their choices
+// were copied, and that would otherwise be lost with the old contact. A
+// fromID already gone from Resend has nothing to carry.
+//
+// It can't tell a new opt-out from one already copied, so every opt-out
+// still on fromID wins: someone who opted back in on intoID after the copy
+// is opted out again if fromID is deleted only later, as when a failed
+// delete is retried.
+func (s *Service) CarryOptOuts(ctx context.Context, fromID, intoID string) error {
+	from, err := s.provider.GetContact(ctx, GetContactInput{ID: fromID})
+	if errors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read the old contact's opt-outs: %w", err)
+	}
+	fromTopics, err := s.provider.ListContactTopics(ctx, ListContactTopicsInput{ContactId: fromID})
+	if errors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read the old contact's topics: %w", err)
+	}
+	if hasOptOut(fromTopics) {
+		intoTopics, err := s.provider.ListContactTopics(ctx, ListContactTopicsInput{ContactId: intoID})
+		if err != nil {
+			return fmt.Errorf("failed to read the new contact's topics: %w", err)
+		}
+		if optOuts := missingOptOuts(fromTopics, intoTopics); len(optOuts) > 0 {
+			if err := s.provider.UpdateContactTopics(ctx, UpdateContactTopicsInput{
+				ContactId: intoID, Topics: optOuts,
+			}); err != nil {
+				return fmt.Errorf("failed to carry topic opt-outs: %w", err)
+			}
+		}
+	}
+	if from.Unsubscribed {
+		if err := s.provider.UpdateContact(ctx, UpdateContactInput{ContactId: intoID, Unsubscribe: true}); err != nil {
+			return fmt.Errorf("failed to carry the unsubscribe: %w", err)
+		}
+	}
+	return nil
+}
+
+func hasOptOut(topics []TopicSubscription) bool {
+	for _, topic := range topics {
+		if topic.Subscription == TopicOptOut {
+			return true
+		}
+	}
+	return false
+}

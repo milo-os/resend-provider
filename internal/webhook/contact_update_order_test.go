@@ -177,10 +177,10 @@ func TestContactAppliedChangeIsNotRepeated(t *testing.T) {
 	h := newOrderHarness(t, false)
 	h.changeAddress()
 	h.reconcile()
-	creates := h.provider.CreateContactCallCount
+	creates, reads := h.provider.CreateContactCallCount, len(h.provider.GetContactInputs)
 	h.webhookEvent(resend.ContactUpdated)
 	h.reconcile()
-	if h.provider.CreateContactCallCount != creates || len(h.provider.GetContactInputs) != 1 {
+	if h.provider.CreateContactCallCount != creates || len(h.provider.GetContactInputs) != reads {
 		t.Fatalf("the applied change was repeated: creates %d, reads %d",
 			h.provider.CreateContactCallCount, len(h.provider.GetContactInputs))
 	}

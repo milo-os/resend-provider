@@ -83,7 +83,7 @@ func (r *ContactController) moveContact(
 	}
 
 	if pending != "" && pending != update.ContactID && pending != update.MovedFrom {
-		if err := r.deleteUnused(ctx, contact, pending); err != nil {
+		if err := r.deleteUnused(ctx, contact, pending, update.ContactID); err != nil {
 			return "", fmt.Errorf("failed to delete the contact an earlier move left: %w", err)
 		}
 	}
@@ -124,19 +124,26 @@ func (r *ContactController) moveContact(
 	original.ResourceVersion = written.ResourceVersion
 	contact.ResourceVersion = written.ResourceVersion
 
-	if err := r.deleteUnused(ctx, contact, update.MovedFrom); err != nil {
+	if err := r.deleteUnused(ctx, contact, update.MovedFrom, update.ContactID); err != nil {
 		return "", fmt.Errorf("failed to delete the old contact: %w", err)
 	}
 	meta.RemoveStatusCondition(&contact.Status.Conditions, ResendContactMoveCondition)
 	return update.ContactID, nil
 }
 
-// deleteUnused deletes a Resend contact unless another Contact uses it.
+// deleteUnused deletes a Resend contact a move left, unless another Contact
+// uses it. It first carries the contact's opt-outs to intoID, the contact the
+// person moved to, since they may have unsubscribed from mail sent to the old
+// address after their choices were copied; if that fails, nothing is
+// deleted.
 func (r *ContactController) deleteUnused(
-	ctx context.Context, contact *notificationmiloapiscomv1alpha1.Contact, providerID string,
+	ctx context.Context, contact *notificationmiloapiscomv1alpha1.Contact, providerID, intoID string,
 ) error {
 	inUse, err := resendContactIDInUseByOthers(ctx, r.Client, contact, providerID)
 	if err != nil || inUse {
+		return err
+	}
+	if err := r.EmailProvider.CarryOptOuts(ctx, providerID, intoID); err != nil {
 		return err
 	}
 	return r.EmailProvider.DeleteContactByID(ctx, providerID)
