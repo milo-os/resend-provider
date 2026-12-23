@@ -208,17 +208,28 @@ func setupLive(
 		log.Info("Resend event definitions differ from the catalog and were left unchanged", "events", drift)
 	}
 
+	ledger := &lifecycle.Ledger{Sent: sent, Messages: messages}
+	processor = newLiveProcessor(cfg, ledger, contactCache, milo.users, sender, metrics, logIDs)
+	return processor, nc.IsConnected, cleanup, nil
+}
+
+// newLiveProcessor is the sending processor, built from connections already
+// made.
+func newLiveProcessor(
+	cfg liveConfig, ledger *lifecycle.Ledger, contacts, users client.Reader, sender *lifecycle.ResendSender,
+	metrics *lifecycle.SendMetrics, logIDs *lifecycle.LogIDs,
+) *lifecycle.Processor {
 	return &lifecycle.Processor{
-		Ledger: &lifecycle.Ledger{Sent: sent, Messages: messages},
+		Ledger: ledger,
 		Sender: sender,
 		Contacts: &lifecycle.MiloContacts{
-			Reader: contactCache, Users: milo.users, Resend: sender, Allowed: cfg.allowed,
+			Reader: contacts, Users: users, Resend: sender, Allowed: cfg.allowed,
 		},
 		Metrics:        metrics,
 		LogIDs:         logIDs,
 		RetryAmbiguous: cfg.retryAmbiguous,
 		GiveUpAfter:    cfg.giveUpAfter,
-	}, nc.IsConnected, cleanup, nil
+	}
 }
 
 // checkSentBucket refuses a sent bucket that could forget a send: one with a
