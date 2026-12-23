@@ -83,7 +83,13 @@ type MiloContacts struct {
 	// Resend reads the address a Resend contact holds, to check it is the
 	// User's current one before anything is sent to it.
 	Resend ResendContacts
+	// Allowed limits whose Contact is looked up. Nil means no limit.
+	Allowed *RecipientDomains
 }
+
+// ErrRecipientNotAllowed means the User's current address is outside
+// MiloContacts.Allowed.
+var ErrRecipientNotAllowed = errors.New("the recipient's domain is not allowed")
 
 // ErrResendRead marks a lookup that failed reading the Resend contact rather
 // than Milo.
@@ -104,21 +110,19 @@ type ResendContacts interface {
 // Contact's Resend contact can still be the old address's, and the
 // condition alone can't rule that out: the contact webhook stamps it with
 // the current generation when it confirms an earlier update.
+//
+// It returns ErrRecipientNotAllowed for a User whose address isn't allowed,
+// before looking for a Contact: without one yet, the person would otherwise
+// be retried, given up and counted as a miss.
 func (m *MiloContacts) Lookup(ctx context.Context, userID string) (string, bool, error) {
-	if userID == "" {
-		return "", false, nil
+	email, found, err := m.userEmail(ctx, userID)
+	if err != nil || !found {
+		return "", false, err
 	}
-	user := &iamv1alpha1.User{}
-	if err := m.Users.Get(ctx, client.ObjectKey{Name: userID}, user); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", false, nil
-		}
-		return "", false, fmt.Errorf("reading the user: %w", err)
+	if !m.Allowed.Allows(email) {
+		return "", false, ErrRecipientNotAllowed
 	}
-	if user.Spec.Email == "" {
-		return "", false, nil
-	}
-	want := emailHash(user.Spec.Email)
+	want := emailHash(email)
 
 	contacts := &notificationmiloapiscomv1alpha1.ContactList{}
 	if err := m.Reader.List(ctx, contacts, client.MatchingFields{ContactSubjectIndex: userID}); err != nil {
@@ -152,11 +156,37 @@ func (m *MiloContacts) Lookup(ctx context.Context, userID string) (string, bool,
 			return "", false, fmt.Errorf("%w: %w", ErrResendRead, err)
 		}
 		// Resend may store an address in another case.
-		if !strings.EqualFold(address, user.Spec.Email) {
+		if !strings.EqualFold(address, email) {
 			return "", false, nil
 		}
 	}
 	return match.Status.ProviderID, true, nil
+}
+
+// RecipientAllowed satisfies DryRunRecipients. It reads the User and nothing
+// else.
+func (m *MiloContacts) RecipientAllowed(ctx context.Context, userID string) (allowed, known bool, err error) {
+	email, found, err := m.userEmail(ctx, userID)
+	if err != nil || !found {
+		return false, false, err
+	}
+	return m.Allowed.Allows(email), true, nil
+}
+
+// userEmail reads the User's current address. found is false when the User is
+// missing or has no email.
+func (m *MiloContacts) userEmail(ctx context.Context, userID string) (email string, found bool, err error) {
+	if userID == "" {
+		return "", false, nil
+	}
+	user := &iamv1alpha1.User{}
+	if err := m.Users.Get(ctx, client.ObjectKey{Name: userID}, user); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("reading the user: %w", err)
+	}
+	return user.Spec.Email, user.Spec.Email != "", nil
 }
 
 // resendContactCurrent reports whether the Contact controller has handled

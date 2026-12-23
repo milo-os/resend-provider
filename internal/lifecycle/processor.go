@@ -18,6 +18,10 @@ const (
 	OutcomeSent      Outcome = "sent"
 	OutcomeDryRun    Outcome = "dry_run"
 	OutcomeDuplicate Outcome = "duplicate"
+	// OutcomeRecipientNotAllowed is a person outside the allowed recipient
+	// domains. It is neither a miss nor recorded, so a later call sends if
+	// the list is widened.
+	OutcomeRecipientNotAllowed Outcome = "recipient_not_allowed"
 	// OutcomeStaleClaim, OutcomeAmbiguous, OutcomeRejected and
 	// OutcomeInvalid are misses: the person may not get the email. Each also
 	// counts in Misses.
@@ -94,6 +98,14 @@ type ContactLookup interface {
 	Lookup(ctx context.Context, userID string) (contactID string, found bool, err error)
 }
 
+// DryRunRecipients tells a dry run whether the recipient limit allows a
+// person.
+type DryRunRecipients interface {
+	// RecipientAllowed reports whether the user's current address is
+	// allowed. known is false when the user is missing or has no email.
+	RecipientAllowed(ctx context.Context, userID string) (allowed, known bool, err error)
+}
+
 // SendMetrics counts what the processor does.
 type SendMetrics struct {
 	// Outcomes counts mapped calls by event and outcome.
@@ -156,6 +168,9 @@ type Processor struct {
 	LogIDs   *LogIDs
 	// DryRun logs what would be sent and writes nothing.
 	DryRun bool
+	// DryRunRecipients, if set, lets a dry run log who the recipient limit
+	// would skip. Nil when there is no limit. Unused outside dry run.
+	DryRunRecipients DryRunRecipients
 	// RetryAmbiguous releases the claim after a send whose outcome is
 	// unknown, such as a Resend 5xx, so RudderStack retries it under the
 	// same Idempotency-Key. When false, such a send counts as sent and as a
@@ -175,6 +190,9 @@ type Processor struct {
 // sendTimeout bounds one Resend send, which runs detached from the caller so
 // that a caller hanging up can't cut it short.
 const sendTimeout = 30 * time.Second
+
+// dryRunReadTimeout bounds a dry run's read of the User.
+const dryRunReadTimeout = 5 * time.Second
 
 // missReleaseFailed is the miss reason for a claim that a failed send
 // couldn't release. It stays pending, so no retry can send it.
@@ -291,8 +309,7 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 	}
 
 	if p.DryRun {
-		log.Info("Would send event", "dryRun", true)
-		return OutcomeDryRun
+		return p.dryRun(ctx, log, call)
 	}
 
 	seen, err := p.Ledger.MessageSeen(ctx, call.MessageID)
@@ -306,6 +323,10 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 
 	contactID, found, err := p.Contacts.Lookup(ctx, call.UserID)
 	if err != nil {
+		if errors.Is(err, ErrRecipientNotAllowed) {
+			log.Info("Skipped a person outside the allowed recipient domains")
+			return OutcomeRecipientNotAllowed
+		}
 		if errors.Is(err, ErrRateLimited) {
 			// The Resend contact read hit the limit: a 429, never given up.
 			log.Info("Resend rate limit reached reading the contact; asking RudderStack to retry")
@@ -384,6 +405,32 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 		p.recordMessage(writeCtx, log, call)
 		return OutcomeAmbiguous
 	}
+}
+
+// dryRun logs what a call would do. It writes nothing, and a User it can't
+// read never makes RudderStack retry.
+func (p *Processor) dryRun(ctx context.Context, log logr.Logger, call Call) Outcome {
+	if p.DryRunRecipients != nil {
+		readCtx, cancel := context.WithTimeout(ctx, dryRunReadTimeout)
+		defer cancel()
+		allowed, known, err := p.DryRunRecipients.RecipientAllowed(readCtx, call.UserID)
+		if err != nil || !known {
+			reason := "the user is missing or has no email"
+			if err != nil {
+				if reason = lookupErrorReason(err); reason == "" {
+					reason = "request failed"
+				}
+			}
+			log.Info("Can't tell whether the event would be sent or skipped", "dryRun", true, "reason", reason)
+			return OutcomeDryRun
+		}
+		if !allowed {
+			log.Info("Would skip a person outside the allowed recipient domains", "dryRun", true)
+			return OutcomeRecipientNotAllowed
+		}
+	}
+	log.Info("Would send event", "dryRun", true)
+	return OutcomeDryRun
 }
 
 func (p *Processor) markSent(ctx context.Context, log logr.Logger, claim Claim) {

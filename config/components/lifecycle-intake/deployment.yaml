@@ -48,8 +48,9 @@ spec:
             - name: CERT_DIR
               value: /etc/lifecycle-intake/serving-certs
             # Dry run logs what would be sent and needs neither NATS, Milo
-            # nor a Resend key. Set it to "false" only once the environment
-            # supplies all three; see docs/lifecycle-intake.md.
+            # nor a Resend key, except Milo when ALLOWED_RECIPIENT_DOMAINS
+            # limits who is emailed. Set it to "false" only once the
+            # environment supplies all three; see docs/lifecycle-intake.md.
             - name: DRY_RUN
               value: "true"
             # The ledger. Empty is fine in dry run.

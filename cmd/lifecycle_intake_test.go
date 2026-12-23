@@ -69,16 +69,17 @@ func TestLifecycleIntakeDryRunDefaultsOn(t *testing.T) {
 	}
 }
 
-// The intake serves calls on the intake listener and stops when its context
-// ends.
-func TestLifecycleIntakeServes(t *testing.T) {
+// startIntake runs the intake and returns a function that posts a body and
+// one that stops the intake.
+func startIntake(
+	t *testing.T, cfg intakeConfig, getenv func(string) string,
+) (post func(token, body string) int, stop func()) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
 	ready := make(chan net.Addr, 1)
 	done := make(chan error, 1)
-	go func() {
-		done <- runLifecycleIntake(ctx, testIntakeConfig(),
-			env(map[string]string{envIntakeTokenPrevious: testIntakeToken, envLogHMACKey: testLogKey}), ready)
-	}()
+	go func() { done <- runLifecycleIntake(ctx, cfg, getenv, ready) }()
 
 	var addr net.Addr
 	select {
@@ -89,9 +90,9 @@ func TestLifecycleIntakeServes(t *testing.T) {
 		t.Fatal("intake did not start")
 	}
 
-	post := func(token string) int {
+	post = func(token, body string) int {
 		req, _ := http.NewRequest(http.MethodPost, "http://"+addr.String()+"/lifecycle/v1/rudderstack",
-			strings.NewReader(`{"type":"identify","userId":"u"}`))
+			strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+token)
 		resp, err := http.DefaultClient.Do(req)
@@ -101,22 +102,33 @@ func TestLifecycleIntakeServes(t *testing.T) {
 		_ = resp.Body.Close()
 		return resp.StatusCode
 	}
-	if got := post(testIntakeToken); got != http.StatusOK {
+	stop = func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("intake stopped with %v", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("intake did not stop")
+		}
+	}
+	return post, stop
+}
+
+// The intake serves calls on the intake listener and stops when its context
+// ends.
+func TestLifecycleIntakeServes(t *testing.T) {
+	post, stop := startIntake(t, testIntakeConfig(),
+		env(map[string]string{envIntakeTokenPrevious: testIntakeToken, envLogHMACKey: testLogKey}))
+	const body = `{"type":"identify","userId":"u"}`
+	if got := post(testIntakeToken, body); got != http.StatusOK {
 		t.Fatalf("got %d, want 200", got)
 	}
-	if got := post("x" + testIntakeToken); got != http.StatusUnauthorized {
+	if got := post("x"+testIntakeToken, body); got != http.StatusUnauthorized {
 		t.Fatalf("got %d, want 401", got)
 	}
-
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("intake stopped with %v", err)
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("intake did not stop")
-	}
+	stop()
 }
 
 func TestLifecycleIntakeRequiresTLSUnlessInsecure(t *testing.T) {
