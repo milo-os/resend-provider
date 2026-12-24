@@ -125,7 +125,7 @@ it as sent and as a miss:
 
 - a claim still pending after 5 minutes, left by a crash;
 - a Resend 5xx answer or a timeout after the request left, unless
-  `--retry-ambiguous-sends` is on and no other event follows this one;
+  `--retry-ambiguous-sends` is on and the event isn't `payment_step.done`;
 - a claim a failed send couldn't release, which no retry can then send.
 
 Answers that show nothing was sent are retried, by RudderStack or, for an event
@@ -144,7 +144,8 @@ call that keeps getting a 5xx answer is given up `--give-up-after` (default
 backoff) after the intake's first retry answer for it: the intake answers
 200, counts `misses{reason="gave_up"}` and `gave_up_total` by the failing
 outcome, and records the message so later copies are skipped. Each lost
-event is counted once, however many calls for it are given up; the later
+event is counted once, except an unclear sign-up (see
+[Order of events](#order-of-events)), however many calls for it are given up; the later
 ones are `gave_up_again`. A 429 is never given up, but starts the clock.
 
 The clock starts at the intake's first retry answer, so a call RudderStack
@@ -210,9 +211,21 @@ an event is held until at least 5 minutes after the one it follows was sent:
   on record, and the events above don't wait for it.
 - **When the order can't be read,** nothing is sent: a live call gets 503, and
   a parked one stays.
-- **Unclear sends:** an unclear `user.signed_up` or `payment_step.done` always
-  counts as sent and as a miss, even with `--retry-ambiguous-sends` on, so that
-  the event after it still waits.
+- **Unclear sends:** an unclear `payment_step.done` always counts as sent and as
+  a miss. So does an unclear `user.signed_up`, unless
+  `--retry-ambiguous-sends` is on and the sweep didn't send it. Then:
+  - RudderStack retries it under the same `Idempotency-Key`, until the intake
+    gives it up after `--give-up-after`. The ledger keeps it on record, so
+    `payment_step.done` waits until 5 minutes after a retry is sent.
+  - Nothing sends it later than 3 hours after the first unclear send. If it
+    still isn't settled then, `payment_step.done` goes 5 minutes later, and a
+    later sign-up call counts as a `stale_claim` miss, even if the sign-up was
+    already given up.
+  - After the flag is turned off, one that is already unclear can still be
+    sent again in those 3 hours.
+  - An image from before this change doesn't wait for one. With the flag on,
+    don't roll back and forward again within 3 hours, or `payment_step.done`
+    can go first.
 - **Expiry:** an event held for a person who can be emailed doesn't expire while
   it waits.
 

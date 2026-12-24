@@ -100,6 +100,10 @@ func (o *Order) MustWait(ctx context.Context, userID, event string, since, now t
 	if found && now.Sub(entry.At) < followGap {
 		return true, nil
 	}
+	// It may be sent again until unclearRetryFor is over.
+	if found && entry.State == stateUnclear && now.Sub(entry.UnclearSince) < unclearRetryFor+followGap {
+		return true, nil
+	}
 	if !found && event == EventPaymentStepDone && now.Sub(since) < signUpWait {
 		return true, nil
 	}

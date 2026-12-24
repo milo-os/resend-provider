@@ -230,8 +230,8 @@ type Processor struct {
 	// RetryAmbiguous releases the claim after a send whose outcome is
 	// unknown, such as a Resend 5xx, so RudderStack retries it under the
 	// same Idempotency-Key. When false, such a send counts as sent and as a
-	// miss, as does one of an event that others follow. Set it only once
-	// staging shows Resend honours the key.
+	// miss, as one of payment_step.done always does. Set it only once staging
+	// shows Resend honours the key.
 	RetryAmbiguous bool
 	// GiveUpAfter is how long after a call's first failed attempt the intake
 	// stops asking RudderStack to retry it, answers 200 and counts the miss.
@@ -427,7 +427,7 @@ func (p *Processor) process(
 	case InFlight:
 		return OutcomeInFlight
 	case StaleClaim:
-		log.Info("A send claimed over five minutes ago never finished; counting it as sent")
+		log.Info("An earlier send never finished or stayed unclear; counting it as sent")
 		p.recordMessage(ctx, log, call)
 		return OutcomeStaleClaim
 	}
@@ -484,9 +484,11 @@ func (p *Processor) process(
 		log.Error(sendErr, "Resend rejected the event")
 		p.recordMessage(writeCtx, log, call)
 		return OutcomeRejected
-	case p.RetryAmbiguous && !isFollowed(plan.Event):
-		// One that others follow must stay on record, since Resend may have
-		// it, and parking it could outlast the Idempotency-Key.
+	case p.RetryAmbiguous && plan.Event != EventPaymentStepDone:
+		if isFollowed(plan.Event) {
+			// Resend may have it, so the events after it must still see it.
+			claim = claim.unclear(p.now())
+		}
 		p.release(writeCtx, log, claim)
 		log.Error(sendErr, "The send may have failed; asking RudderStack to retry under the same Idempotency-Key")
 		return OutcomeResendError
