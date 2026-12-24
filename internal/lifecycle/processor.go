@@ -60,15 +60,19 @@ const (
 	// looked up in a sweep. It is counted every sweep until they can be.
 	OutcomeParkedLookupError Outcome = "parked_lookup_error"
 
-	// The next three end a parked call that is never sent. Only
+	// The next four end a parked call that is never sent. Only
 	// OutcomeParkedExpired is a miss.
 
 	// OutcomeParkedExpired is a call parked for ParkedFor whose person was
-	// approved, or whose state couldn't be read.
+	// approved with no sign that their address is unverified, or whose state
+	// couldn't be read.
 	OutcomeParkedExpired Outcome = "parked_expired"
 	// OutcomeParkedNotApproved is a call parked for ParkedFor whose person
 	// Milo shows was never approved.
 	OutcomeParkedNotApproved Outcome = "parked_not_approved"
+	// OutcomeParkedUnverified is a call parked for ParkedFor whose person was
+	// approved but never verified their address, so Milo gave them no Contact.
+	OutcomeParkedUnverified Outcome = "parked_unverified"
 	// OutcomeParkedUserDeleted is a parked call whose User was deleted.
 	OutcomeParkedUserDeleted Outcome = "parked_user_deleted"
 )

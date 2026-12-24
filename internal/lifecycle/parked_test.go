@@ -315,13 +315,15 @@ type approved struct{}
 
 func (approved) UserDeleted(context.Context, string) (bool, error)   { return false, nil }
 func (approved) NeverApproved(context.Context, string) (bool, error) { return false, nil }
+func (approved) Unverified(context.Context, string) (bool, error)    { return false, nil }
 
 // expectEnded fails unless exactly one parked call ended, as outcome, and it
 // counts as lost only if it is a loss.
 func (h *harness) expectEnded(t *testing.T, outcome Outcome) {
 	t.Helper()
 	h.expectParked(t, 0)
-	for _, o := range []Outcome{OutcomeParkedExpired, OutcomeParkedNotApproved, OutcomeParkedUserDeleted} {
+	for _, o := range []Outcome{OutcomeParkedExpired, OutcomeParkedNotApproved, OutcomeParkedUnverified,
+		OutcomeParkedUserDeleted} {
 		want := 0.0
 		if o == outcome {
 			want = 1
@@ -343,7 +345,8 @@ func (h *harness) expectEnded(t *testing.T, outcome Outcome) {
 }
 
 // Only a deleted User ends a parked call before 14 days. At 14 days the call
-// is lost unless Milo shows that the person was never approved.
+// is lost unless Milo shows that the person was never approved, or never
+// verified their address.
 func TestParked_Endings(t *testing.T) {
 	for name, tc := range map[string]struct {
 		milo  func(*MiloContacts)
@@ -352,12 +355,20 @@ func TestParked_Endings(t *testing.T) {
 		early bool
 		want  Outcome
 	}{
-		"deleted":        {early: true, want: OutcomeParkedUserDeleted},
-		"being deleted":  {after: []client.Object{deletingUser()}, early: true, want: OutcomeParkedUserDeleted},
-		"rejected":       {after: inState("Rejected", "Rejected"), want: OutcomeParkedNotApproved},
-		"never approved": {after: inState("Pending", "Pending"), want: OutcomeParkedNotApproved},
-		"approved":       {after: inState("Approved", "Approved"), want: OutcomeParkedExpired},
-		"stale status":   {after: inState("Pending", "Approved"), want: OutcomeParkedExpired},
+		"deleted":              {early: true, want: OutcomeParkedUserDeleted},
+		"being deleted":        {after: []client.Object{deletingUser()}, early: true, want: OutcomeParkedUserDeleted},
+		"rejected":             {after: inState("Rejected", "Rejected"), want: OutcomeParkedNotApproved},
+		"never approved":       {after: inState("Pending", "Pending"), want: OutcomeParkedNotApproved},
+		"approved":             {after: inState("Approved", "Approved"), want: OutcomeParkedExpired},
+		"stale status":         {after: inState("Pending", "Approved"), want: OutcomeParkedExpired},
+		"unverified":           {after: awaitingVerification("Unverified"), want: OutcomeParkedUnverified},
+		"verification unknown": {after: awaitingVerification(""), want: OutcomeParkedExpired},
+		"unreadable user when asked about verification": {
+			after: awaitingVerification("Unverified"),
+			// Deleted and never approved each read the User first.
+			milo: func(m *MiloContacts) { m.Users = &failingUserGets{Reader: m.Users, after: 2} },
+			want: OutcomeParkedExpired,
+		},
 		"unreadable user": {
 			after: inState("Pending", "Pending"),
 			milo:  func(m *MiloContacts) { m.Users = failingGet{m.Users, "User", errors.New("refused")} },

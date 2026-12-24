@@ -290,6 +290,30 @@ func (m *MiloContacts) NeverApproved(ctx context.Context, userID string) (bool, 
 	return state == iamv1alpha1.PlatformAccessStatePending || state == iamv1alpha1.PlatformAccessStateRejected, nil
 }
 
+// Milo's user contact controller sets this condition on a User. Milo doesn't
+// export the names; if they change, people count as lost again.
+const (
+	contactSyncedCondition     = "ContactSynced"
+	awaitingVerificationReason = "AwaitingEmailVerification"
+)
+
+// Unverified satisfies People. Milo sets the reason only for someone approved.
+// The address's state alone isn't enough: Milo had it before it began to
+// withhold Contacts, when a missing Contact was a fault.
+func (m *MiloContacts) Unverified(ctx context.Context, userID string) (bool, error) {
+	user := &iamv1alpha1.User{}
+	found, err := m.getLive(ctx, userID, user)
+	if err != nil {
+		return false, fmt.Errorf("reading the user: %w", err)
+	}
+	if !found {
+		return false, ErrUserNotFound
+	}
+	synced := meta.FindStatusCondition(user.Status.Conditions, contactSyncedCondition)
+	return user.Status.EmailVerification == iamv1alpha1.EmailVerificationStateUnverified &&
+		synced != nil && synced.Status == metav1.ConditionFalse && synced.Reason == awaitingVerificationReason, nil
+}
+
 // getLive reads a cluster-scoped object from Milo. found is false only when
 // Milo says that very object doesn't exist: a 404 for the path, as from a
 // proxy or while Milo doesn't serve the type, is an error.
