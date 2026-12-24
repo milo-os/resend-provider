@@ -239,8 +239,20 @@ func (f *failingUserGets) Get(ctx context.Context, key client.ObjectKey, obj cli
 	return f.Reader.Get(ctx, key, obj, opts...)
 }
 
+// noContactListFor fails every list of one User's Contacts.
+type noContactListFor struct{ client.Reader }
+
+func (n noContactListFor) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	for _, opt := range opts {
+		if _, ok := opt.(client.MatchingFields); ok {
+			return errors.New("refused")
+		}
+	}
+	return n.Reader.List(ctx, list, opts...)
+}
+
 // Only Milo saying both that the address is unverified and that it withholds
-// the Contact for that counts.
+// the Contact for that counts, and only without a Contact to send to.
 func TestPeople_Unverified(t *testing.T) {
 	// with is an approved User with this verification state and condition.
 	with := func(state iamv1alpha1.EmailVerificationState, status metav1.ConditionStatus, reason string) []client.Object {
@@ -253,11 +265,27 @@ func TestPeople_Unverified(t *testing.T) {
 		}
 		return objs
 	}
+	and := func(contact *notificationmiloapiscomv1alpha1.Contact) []client.Object {
+		return append(awaitingVerification("Unverified"), contact)
+	}
+	notInResend := milocontact("milo-system", "user-person", personAddress, "")
+	notInResend.Status.Conditions = nil
+	someoneElses := milocontact("milo-system", "user-other", personAddress, "resend-1")
+	someoneElses.Spec.SubjectRef.Name = "other"
+	deleting := milocontact("milo-system", "user-person", personAddress, "resend-1")
+	now := metav1.Now()
+	deleting.DeletionTimestamp, deleting.Finalizers = &now, []string{"example.test/hold"}
 	for name, tc := range map[string]struct {
 		objs    []client.Object
 		want    bool
 		wantErr bool
 	}{
+		"has a Contact":                  {objs: and(milocontact("milo-system", "user-person", personAddress, "resend-1"))},
+		"has a Contact not in Resend":    {objs: and(notInResend)},
+		"Contact has another address":    {objs: and(milocontact("milo-system", "user-person", strayAddress, "resend-1")), want: true},
+		"Contact names someone else":     {objs: and(someoneElses), want: true},
+		"Contact being deleted":          {objs: and(deleting), want: true},
+		"reason left on a synced User":   {objs: with("Unverified", metav1.ConditionTrue, "AwaitingEmailVerification")},
 		"unverified":                     {objs: awaitingVerification("Unverified"), want: true},
 		"not synced yet":                 {objs: awaitingVerification("")},
 		"unknown value":                  {objs: awaitingVerification("Other")},
@@ -280,6 +308,11 @@ func TestPeople_Unverified(t *testing.T) {
 	lookup.Users = failingGet{lookup.Users, "User", pathNotFound}
 	if got, err := lookup.Unverified(context.Background(), testUser); got || err == nil {
 		t.Fatalf("failed read: Unverified = %v, %v", got, err)
+	}
+	lookup = newLookup(t, awaitingVerification("Unverified")...)
+	lookup.Reader = noContactListFor{lookup.Reader}
+	if got, err := lookup.Unverified(context.Background(), testUser); got || err == nil {
+		t.Fatalf("failed read of the Contacts: Unverified = %v, %v", got, err)
 	}
 }
 
@@ -502,7 +535,7 @@ func TestProcess_ResendReadRefusalIsLoggedWithStatus(t *testing.T) {
 
 	h := newHarness(t)
 	h.processor.Contacts = lookup
-	call := Call{Type: "track", Event: "Signed Up", UserID: testUser, MessageID: "m-1"}
+	call := Call{Type: "track", Event: "datumctl Used", UserID: testUser, MessageID: "m-1"}
 	if got := h.process(t, call); got != OutcomeLookupError {
 		t.Fatalf("got %s", got)
 	}

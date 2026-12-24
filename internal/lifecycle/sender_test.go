@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -65,6 +66,7 @@ func TestEnsureDefinitions(t *testing.T) {
 		events: map[string]map[string]string{
 			EventSignedUp:       nil,
 			EventAgentConnected: {"via": "number"}, // drifted
+			// EventPaymentStepDone is missing.
 		},
 		raceOn: EventResourceCreated,
 	}
@@ -75,8 +77,11 @@ func TestEnsureDefinitions(t *testing.T) {
 	if len(drift) != 1 || drift[0] != EventAgentConnected {
 		t.Fatalf("drift = %v, want agent.connected", drift)
 	}
-	if len(f.creates) != 1 || f.creates[0] != EventResourceCreated {
-		t.Fatalf("creates = %v, want resource.created only", f.creates)
+	if !slices.Equal(f.creates, []string{EventResourceCreated, EventPaymentStepDone}) {
+		t.Fatalf("creates = %v, want the two missing events", f.creates)
+	}
+	if f.events[EventPaymentStepDone]["via"] != "string" {
+		t.Fatalf("payment_step.done created with schema %v", f.events[EventPaymentStepDone])
 	}
 	if f.events[EventAgentConnected]["via"] != "number" {
 		t.Fatal("an existing definition was changed")
@@ -108,6 +113,9 @@ func TestPlanCall(t *testing.T) {
 		key     string
 		payload map[string]any
 	}{
+		{Call{Type: "track", Event: "Default Payment Method Saved"}, EventPaymentStepDone, "once", map[string]any{"via": "card"}},
+		{Call{Type: "track", Event: "Invitation Accepted"}, EventPaymentStepDone, "once", map[string]any{"via": "invitation"}},
+		{Call{Type: "track", Event: "Invoice Terms Applied"}, EventPaymentStepDone, "once", map[string]any{"via": "invoice_terms"}},
 		{Call{Type: "track", Event: "Signed Up"}, EventSignedUp, "once", nil},
 		{Call{Type: "track", Event: "datumctl Used"}, EventAgentConnected, "once", map[string]any{"via": "datumctl"}},
 		{Call{Type: "track", Event: "MCP Used"}, EventAgentConnected, "once", map[string]any{"via": "mcp"}},

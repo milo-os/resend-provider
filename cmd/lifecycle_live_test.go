@@ -111,14 +111,15 @@ func testLiveConfig(natsURL string) liveConfig {
 		parkedBucket: "lifecycle-parked", resendPerSecond: 2, resendMaxWait: time.Second, giveUpAfter: 2 * time.Hour}
 }
 
-// The intake starts only if it may purge the parked bucket, and checking that
-// leaves the entries alone. Getting past the check ends at the Milo kubeconfig.
-func TestSetupLiveNeedsToPurgeParkedCalls(t *testing.T) {
+// The intake starts only if it may purge the parked bucket and read both
+// buckets from their leaders, and checking that leaves the entries alone.
+// Getting past the checks ends at the Milo kubeconfig.
+func TestSetupLiveNeedsItsNATSPermissions(t *testing.T) {
 	writeKubeconfig(t, "clusters: [")
 	const pass = "0123456789"
-	denied := &natsserver.Permissions{Publish: &natsserver.SubjectPermission{
-		Allow: []string{">"}, Deny: []string{"$JS.API.STREAM.PURGE.KV_lifecycle-parked"},
-	}}
+	deny := func(subject string) *natsserver.Permissions {
+		return &natsserver.Permissions{Publish: &natsserver.SubjectPermission{Allow: []string{">"}, Deny: []string{subject}}}
+	}
 	for name, tc := range map[string]struct {
 		permissions *natsserver.Permissions
 		ttl         time.Duration
@@ -126,7 +127,15 @@ func TestSetupLiveNeedsToPurgeParkedCalls(t *testing.T) {
 	}{
 		"allowed":           {want: "loading the Milo kubeconfig"},
 		"allowed, with TTL": {ttl: 720 * time.Hour, want: "loading the Milo kubeconfig"},
-		"denied":            {permissions: denied, want: "checking that parked calls can be removed"},
+		"purge denied": {permissions: deny("$JS.API.STREAM.PURGE.KV_lifecycle-parked"),
+			want: "checking that parked calls can be removed"},
+		"leader reads of sent denied": {permissions: deny("$JS.API.STREAM.MSG.GET.KV_lifecycle-sent"),
+			want: "checking that the order of events can be read"},
+		"leader reads of parked denied": {permissions: deny("$JS.API.STREAM.MSG.GET.KV_lifecycle-parked"),
+			want: "checking that the order of events can be read"},
+		// Direct reads can come from a replica that lags, so the order check
+		// must not use them.
+		"direct reads denied": {permissions: deny("$JS.API.DIRECT.GET.>"), want: "loading the Milo kubeconfig"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			natsURL, js := startTestNATS(t, &natsserver.User{Username: "admin", Password: pass},
@@ -149,7 +158,11 @@ func TestSetupLiveNeedsToPurgeParkedCalls(t *testing.T) {
 				}
 			}
 			cfg := testLiveConfig(strings.Replace(natsURL, "nats://", "nats://intake:"+pass+"@", 1))
-			_, _, _, err = setupLive(ctx, cfg, liveEnv(), newLogger(), nil, nil, nil, func(error) {})
+			// NATS doesn't answer what it denies, so don't sit out the checks' own
+			// timeouts.
+			setupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			_, _, _, err = setupLive(setupCtx, cfg, liveEnv(), newLogger(), nil, nil, nil, func(error) {})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want an error containing %q", err, tc.want)
 			}
@@ -236,8 +249,12 @@ func TestNewLiveProcessorAppliesTheRecipientLimit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			processor := newLiveProcessor(cfg,
-				&lifecycle.Ledger{Sent: bucket("lifecycle-sent"), Messages: bucket("lifecycle-messages")}, parked,
+			ledger := &lifecycle.Ledger{Sent: bucket("lifecycle-sent"), Messages: bucket("lifecycle-messages")}
+			order, err := lifecycle.OpenOrder(t.Context(), js, "lifecycle-sent", "lifecycle-parked")
+			if err != nil {
+				t.Fatal(err)
+			}
+			processor := newLiveProcessor(cfg, ledger, parked, order,
 				milo, milo, lifecycle.NewResendSender("re_test_not_a_real_key", base, 2, time.Second),
 				lifecycle.NewSendMetrics(prometheus.NewRegistry()), logIDs)
 

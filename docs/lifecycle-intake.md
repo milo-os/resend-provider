@@ -8,7 +8,7 @@ what it would send and needs neither NATS, Milo nor a Resend key. With a
 
 | Answer | When |
 |---|---|
-| 200 | Calls handled: sent, already sent, [parked](#parking) until the person has a Contact, with no Resend output, outside the recipient limit, or given up and counted as missed |
+| 200 | Calls handled: sent, already sent, [parked](#parking) until they can be sent, with no Resend output, outside the recipient limit, or given up and counted as missed |
 | 400 | Body isn't JSON, or a call has no `type` |
 | 401 | No accepted bearer token |
 | 404 / 405 | Another path, or a method other than POST |
@@ -59,6 +59,7 @@ Each mapped call becomes at most one Resend event:
 | RudderStack track | Resend event | Payload | Sent once per |
 |---|---|---|---|
 | `Signed Up` | `user.signed_up` | | person |
+| `Default Payment Method Saved`, `Invitation Accepted`, `Invoice Terms Applied` | `payment_step.done` | `via`: `card`, `invitation` or `invoice_terms` | person, whichever comes first |
 | `datumctl Used`, `MCP Used` | `agent.connected` | `via` | person |
 | `Domain Added`, `Proxy Added`, `Workload Deployed`, `Tunnel Added`, `DNS Zone Added`, `Network Load Balancer Added` | `resource.created` | `kind`: `domain`, `proxy`, `workload`, `tunnel`, `dns_zone` or `network_load_balancer` | person and kind |
 
@@ -66,6 +67,11 @@ Each mapped call becomes at most one Resend event:
 `userId`, so the call names the account that added the member, and a
 welcome would reach the wrong person. It can be mapped once that rule sets
 `userId` to the member, `object.spec.userRef.name`.
+
+`payment_step.done` means the person has no payment step left. Its three
+calls name the person who made the request, so nobody can end someone else's
+reminder. Some events also wait for another; see
+[Order of events](#order-of-events).
 
 The person is found through the Milo Contact for their own address. Any
 Contact may name a User: Milo's admission only checks that the User exists,
@@ -111,10 +117,11 @@ it as sent and as a miss:
 
 - a claim still pending after 5 minutes, left by a crash;
 - a Resend 5xx answer or a timeout after the request left, unless
-  `--retry-ambiguous-sends` is on;
+  `--retry-ambiguous-sends` is on and no other event follows this one;
 - a claim a failed send couldn't release, which no retry can then send.
 
-Answers that show nothing was sent are retried: Resend's 429, 409
+Answers that show nothing was sent are retried, by RudderStack or, for an event
+[others follow](#order-of-events), by the sweep: Resend's 429, 409
 `concurrent_idempotent_requests`, 401, 403, 408 and 425, and requests that
 never reached Resend. Other 4xx answers are dropped and counted as rejected.
 Alert on any increase in the misses, for example
@@ -155,8 +162,8 @@ rest with 429. The intake keeps reconnecting to NATS through an outage,
 answering 503 and reporting not ready meanwhile, and exits if the NATS
 connection or the Contact cache stops for good. At startup it refuses a
 `lifecycle-sent` bucket with a TTL, a `lifecycle-parked` one with a TTL under 28
-days or that it can't list or purge, and either if it is in memory or
-discards old keys.
+days or that it can't list or purge, and either if it is in memory, discards
+old keys or can't be read from its leader.
 
 Each send carries the ledger key as Resend's `Idempotency-Key`. Resend's
 send-event docs say a repeat within 24 hours starts no new run; only staging
@@ -167,13 +174,53 @@ automation emails, and a step whose topic the contact opted out of is
 skipped. Whether an event for an unsubscribed contact still starts a run is
 not documented; staging has to show it.
 
+## Order of events
+
+An automation that starts on one event and waits for a second can miss the
+second if it comes too early, and then email someone who needs no reminder. So
+an event is held until at least 5 minutes after the one it follows was sent:
+
+| Event | Follows |
+|---|---|
+| `payment_step.done` | `user.signed_up` |
+| `resource.created` | `payment_step.done` |
+
+- **Where it waits:** in the [parked](#parking) bucket, so a restart doesn't
+  lose it, and the sent ledger still allows each event once. The call is
+  answered 200, and a sweep sends the event once its wait is over. Holding ends
+  30 seconds after the 5 minutes, the longest a send takes after its claim.
+- **No sign-up on record:** `payment_step.done` waits 3 hours after it was first
+  parked, which is how long RudderStack retries a call, then is sent. This also
+  applies to people who signed up before the intake existed. A sign-up that
+  arrives later still is sent after it.
+- **No `payment_step.done` on record:** `resource.created` is sent at once.
+- **When the first event fails:** `user.signed_up` and `payment_step.done` are
+  parked, not left to RudderStack, when Resend limits or never gets them or the
+  person can't be looked up. Otherwise nothing would show that they are on their
+  way. The sweep retries them. A call that never got that far, because NATS was
+  down, no User has its ID, or a request limit or the body's time ran out, isn't
+  on record, and the events above don't wait for it.
+- **When the order can't be read,** nothing is sent: a live call gets 503, and
+  a parked one stays.
+- **Unclear sends:** an unclear `user.signed_up` or `payment_step.done` always
+  counts as sent and as a miss, even with `--retry-ambiguous-sends` on, so that
+  the event after it still waits.
+- **Expiry:** an event held for a person who can be emailed doesn't expire while
+  it waits.
+
+An automation must make the wait its first step after the starting event.
+
+The order is read from the leader of each bucket's stream. Any replica may
+answer an ordinary KV read, and one that lags would hide an event just parked.
+
 ## Parking
 
 Milo creates a Contact only once a User is approved and, after Milo v0.44.1,
 has a verified email address. But `Signed Up` arrives at sign-up. So a call for a User without a usable Contact is parked: stored in
 the `lifecycle-parked` bucket and answered 200. Every minute the intake looks
 for parked people who now have one, and sends through the same checks as a
-live call, including the recipient limit and the sent ledger.
+live call, including the recipient limit and the sent ledger. Events waiting
+for [another event](#order-of-events) are parked the same way.
 
 - **What is stored:** under a hash of the person, event and dedup key, the user
   ID, the RudderStack track name, and when the call was first parked. No
@@ -189,8 +236,8 @@ live call, including the recipient limit and the sent ledger.
   |---|---|---|
   | `parked_user_deleted` | The User was deleted. Dropped once a sweep sees it | No |
   | `parked_not_approved` | 14 days passed, and Milo shows the person was never approved: Pending or Rejected | No |
-  | `parked_unverified` | 14 days passed, and the person was approved but Milo shows it withholds their Contact because their address is unverified | No |
-  | `parked_expired` | 14 days passed, and the person was approved or suspended without that reason, or Milo couldn't tell | Yes |
+  | `parked_unverified` | 14 days passed, and the person was approved but has no Contact for their address because Milo shows it as unverified | No |
+  | `parked_expired` | 14 days passed, and the person was approved or suspended without that reason, or has a Contact, or their state couldn't be read | Yes |
 
 - **Rejected people** wait the 14 days, since Milo lets a rejected person be
   approved later.
@@ -202,10 +249,13 @@ live call, including the recipient limit and the sent ledger.
   v0.44.1 and older give approved people a Contact without that check and never
   set the reason, so there an approved person still counts as lost, as does one
   whose verification state is empty. Newer ones also set it for an unverified
-  person who already has a Contact, so a fault with that Contact isn't counted.
-- **How that is read:** live from Milo, never from a cache, and a failed read
-  never counts as deleted, not approved or unverified. The state comes from the User's
-  PlatformAccess, because the User's own status can lag. Someone approved and
+  person who already has a Contact. That person can be sent to, so if a Contact
+  names them with their current address, or the Contacts can't be read, the call
+  counts as lost.
+- **How that is read:** live from Milo, except the Contacts, which come from the
+  same cache as for a send. A failed read never counts as deleted, not approved
+  or unverified. The state comes from the User's PlatformAccess, because the
+  User's own status can lag. Someone approved and
   later rejected counts as a loss if Milo's approval email was due to them. It
   isn't when their address was never verified.
 - **Unclear sends:** a parked send that may or may not have happened counts as
@@ -217,7 +267,9 @@ live call, including the recipient limit and the sent ledger.
   counted as `gave_up_total{outcome="park_full"}`.
 - **A User that doesn't exist** is never parked, so made-up user IDs can't
   fill the bucket. The call gets 503 and is given up as
-  `gave_up_total{outcome="no_user"}`.
+  `gave_up_total{outcome="no_user"}`. While Milo can't be read, a sign-up or
+  `payment_step.done` is parked unchecked, and dropped as `parked_user_deleted`
+  if Milo then shows no such User.
 
 Besides the misses, alert on:
 
@@ -439,7 +491,9 @@ It can't tell that step 15 was missed.
     scoped, `KV_lifecycle-parked` also needs stream purge
     (`$JS.API.STREAM.PURGE.KV_lifecycle-parked`), to remove entries, and
     consumer create (`$JS.API.CONSUMER.CREATE.KV_lifecycle-parked.>`), to list
-    them. The intake refuses to start without either. It tests purge on a key
+    them. Both `KV_lifecycle-sent` and `KV_lifecycle-parked` need reads from the
+    leader (`$JS.API.STREAM.MSG.GET.<stream>`), to keep events in order. The
+    intake refuses to start without any of these. It tests purge on a key
     no entry has, so nothing is removed. NATS doesn't answer a denied request,
     so a missing permission shows as a timeout.
 

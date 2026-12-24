@@ -11,8 +11,8 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// ParkedFor is how long a parked call waits for its person's Contact before
-// it is dropped, and counted as missed unless Milo shows why there is none.
+// ParkedFor is how long a parked call waits to be sent before it is dropped,
+// and counted as missed unless Milo shows why its person has no Contact.
 const ParkedFor = 14 * 24 * time.Hour
 
 // MinParkedTTL is the shortest TTL the parked bucket may have. NATS drops
@@ -34,7 +34,7 @@ const parkedPurgeCheckTimeout = 5 * time.Second
 // ErrParkedFull means no more calls can be parked for now.
 var ErrParkedFull = errors.New("the parked bucket is full")
 
-// Parked holds calls whose person can't be sent to yet, in NATS KV. A key is
+// Parked holds calls that can't be sent yet, in NATS KV. A key is
 // the send's ledger key, a hash, so repeated calls share one entry. The value
 // holds the user ID, to ask Milo what became of the person, but no message ID
 // or address.

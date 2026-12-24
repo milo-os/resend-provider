@@ -65,11 +65,15 @@ func (h *harness) restart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	order, err := OpenOrder(context.Background(), h.js, "lifecycle-sent", "lifecycle-parked")
+	if err != nil {
+		t.Fatal(err)
+	}
 	old := h.processor
 	h.processor = &Processor{
 		Ledger:   &Ledger{Sent: old.Ledger.Sent, Messages: old.Ledger.Messages, Now: old.Ledger.Now},
 		Sender:   old.Sender,
-		Contacts: old.Contacts, ReadyUsers: old.ReadyUsers, People: old.People, Parked: parked,
+		Contacts: old.Contacts, ReadyUsers: old.ReadyUsers, People: old.People, Parked: parked, Order: order,
 		Metrics: old.Metrics, LogIDs: old.LogIDs, GiveUpAfter: old.GiveUpAfter, Now: old.Now,
 	}
 }
@@ -369,6 +373,11 @@ func TestParked_Endings(t *testing.T) {
 			milo: func(m *MiloContacts) { m.Users = &failingUserGets{Reader: m.Users, after: 2} },
 			want: OutcomeParkedExpired,
 		},
+		"unverified, unreadable Contacts": {
+			after: awaitingVerification("Unverified"),
+			milo:  func(m *MiloContacts) { m.Reader = noContactListFor{m.Reader} },
+			want:  OutcomeParkedExpired,
+		},
 		"unreadable user": {
 			after: inState("Pending", "Pending"),
 			milo:  func(m *MiloContacts) { m.Users = failingGet{m.Users, "User", errors.New("refused")} },
@@ -408,6 +417,29 @@ func TestParked_Endings(t *testing.T) {
 				t.Error("an event was sent")
 			}
 		})
+	}
+}
+
+// An unverified person who already has a Contact can be sent to, so sends that
+// fail for 14 days are a loss.
+func TestParked_FailedSendsToAnUnverifiedPersonAreLost(t *testing.T) {
+	h, before := newLimitHarness(t, "", miloUser(personAddress))
+	if got := h.process(t, personCall); got != OutcomeParked {
+		t.Fatalf("got %s, want parked", got)
+	}
+	after := newLookup(t, append(awaitingVerification("Unverified"),
+		milocontact("milo-system", "user-person", personAddress, "resend-1"))...)
+	after.Resend = before.Resend
+	h.processor.Contacts, h.processor.ReadyUsers, h.processor.People = after, after, after
+	h.resend.statuses = []int{http.StatusUnauthorized, http.StatusUnauthorized}
+	h.now = h.now.Add(ParkedFor - time.Second)
+	h.sweep()
+	h.expectParked(t, 1)
+	h.now = h.now.Add(time.Second)
+	h.sweep()
+	h.expectEnded(t, OutcomeParkedExpired)
+	if got := h.outcomes(OutcomeNotSent); got != 2 {
+		t.Errorf("outcomes{not_sent} = %v, want 2 failed sends", got)
 	}
 }
 

@@ -34,12 +34,15 @@ const (
 	EventSignedUp        = "user.signed_up"
 	EventAgentConnected  = "agent.connected"
 	EventResourceCreated = "resource.created"
+	// EventPaymentStepDone means the person has no payment step left.
+	EventPaymentStepDone = "payment_step.done"
 )
 
 // trackMapping is what one RudderStack track event becomes.
 type trackMapping struct {
 	event string
-	// via and kind fill the agent.connected and resource.created payloads.
+	// via fills the agent.connected and payment_step.done payloads, and kind
+	// the resource.created one.
 	via, kind string
 }
 
@@ -50,6 +53,12 @@ type trackMapping struct {
 // member, and a welcome would reach the wrong person. It can be mapped once
 // the rule sets userId to the member.
 var tracks = map[string]trackMapping{
+	// Each names the person who made the request, so a customer can only
+	// affect their own email.
+	"Default Payment Method Saved": {event: EventPaymentStepDone, via: "card"},
+	"Invitation Accepted":          {event: EventPaymentStepDone, via: "invitation"},
+	"Invoice Terms Applied":        {event: EventPaymentStepDone, via: "invoice_terms"},
+
 	"Signed Up":         {event: EventSignedUp},
 	"datumctl Used":     {event: EventAgentConnected, via: "datumctl"},
 	"MCP Used":          {event: EventAgentConnected, via: "mcp"},

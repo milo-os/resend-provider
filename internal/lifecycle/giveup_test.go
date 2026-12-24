@@ -152,7 +152,7 @@ func TestGiveUp_RateLimitedIsNeverGivenUpButStartsTheClock(t *testing.T) {
 	h.resend.mu.Lock()
 	h.resend.statuses = []int{http.StatusTooManyRequests, http.StatusTooManyRequests}
 	h.resend.mu.Unlock()
-	call := signedUpCall("m-1")
+	call := agentCall()
 	if got := h.process(t, call); got != OutcomeRateLimited {
 		t.Fatalf("got %s", got)
 	}
@@ -225,7 +225,7 @@ func (e erroringLookup) Lookup(context.Context, string) (string, bool, error) {
 func TestGiveUp_RateLimitedContactReadIsNeverGivenUp(t *testing.T) {
 	h := newGiveUpHarness(t)
 	h.processor.Contacts = erroringLookup{err: fmt.Errorf("%w: the share is used up", ErrRateLimited)}
-	call := signedUpCall("m-1")
+	call := agentCall()
 	for range 2 {
 		if got := h.process(t, call); got != OutcomeRateLimited || got.HTTPStatus() != http.StatusTooManyRequests {
 			t.Fatalf("got %s", got)
@@ -242,7 +242,7 @@ func TestProcess_ResendReadFailureIsLoggedSafely(t *testing.T) {
 	h := newHarness(t)
 	h.processor.Contacts = erroringLookup{err: fmt.Errorf("%w: %w", ErrResendRead,
 		&statusError{Status: http.StatusForbidden, Name: "restricted_api_key"})}
-	if got := h.process(t, signedUpCall("m-1")); got != OutcomeLookupError {
+	if got := h.process(t, agentCall()); got != OutcomeLookupError {
 		t.Fatalf("got %s", got)
 	}
 	logs := h.logs.String()

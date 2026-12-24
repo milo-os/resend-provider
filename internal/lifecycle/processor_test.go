@@ -192,6 +192,10 @@ func newHarness(t *testing.T, statuses ...int) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	order, err := OpenOrder(context.Background(), js, "lifecycle-sent", "lifecycle-parked")
+	if err != nil {
+		t.Fatal(err)
+	}
 	resend, base := newFakeResend(t, statuses...)
 	ids, _ := NewLogIDs(logKey)
 	h := &harness{js: js, resend: resend, nats: srv, metrics: NewSendMetrics(prometheus.NewRegistry()),
@@ -210,6 +214,7 @@ func newHarness(t *testing.T, statuses ...int) *harness {
 		Metrics:  h.metrics,
 		LogIDs:   ids,
 		Parked:   parked,
+		Order:    order,
 		// Tests that park set who is ready.
 		ReadyUsers: contacts{},
 	}
@@ -218,6 +223,12 @@ func newHarness(t *testing.T, statuses ...int) *harness {
 
 func signedUpCall(messageID string) Call {
 	return Call{Type: "track", Event: "Signed Up", UserID: userID, MessageID: messageID}
+}
+
+// agentCall is a call whose event no other follows, so RudderStack retries it
+// when it fails.
+func agentCall() Call {
+	return Call{Type: "track", Event: "datumctl Used", UserID: userID, MessageID: "m-1"}
 }
 
 func (h *harness) process(t *testing.T, call Call) Outcome {
@@ -350,11 +361,11 @@ func TestProcess_ResendFailures(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t, tc.status)
-			got := h.process(t, signedUpCall("m-1"))
+			got := h.process(t, agentCall())
 			if got != tc.first || got.HTTPStatus() != tc.code {
 				t.Fatalf("got %s (%d), want %s (%d)", got, got.HTTPStatus(), tc.first, tc.code)
 			}
-			h.process(t, signedUpCall("m-1"))
+			h.process(t, agentCall())
 			if h.resend.count() != tc.retrySends {
 				t.Fatalf("sends after retry = %d, want %d", h.resend.count(), tc.retrySends)
 			}
@@ -370,11 +381,11 @@ func TestProcess_ResendFailures(t *testing.T) {
 func TestProcess_RetryAmbiguousReusesIdempotencyKey(t *testing.T) {
 	h := newHarness(t, http.StatusBadGateway)
 	h.processor.RetryAmbiguous = true
-	if got := h.process(t, signedUpCall("m-1")); got != OutcomeResendError {
+	if got := h.process(t, agentCall()); got != OutcomeResendError {
 		t.Fatalf("got %s, want resend_error", got)
 	}
-	h.process(t, signedUpCall("m-1"))
-	if h.resend.count() != 1 || h.resend.sends[0].idempotencyKey != SendKey(userID, EventSignedUp, onceKey) {
+	h.process(t, agentCall())
+	if h.resend.count() != 1 || h.resend.sends[0].idempotencyKey != SendKey(userID, EventAgentConnected, onceKey) {
 		t.Fatalf("unexpected sends %+v", h.resend.sends)
 	}
 }
@@ -422,10 +433,10 @@ func TestProcess_CallerHangingUpDoesNotCutTheSend(t *testing.T) {
 func TestProcess_UnreachableResendIsRetried(t *testing.T) {
 	h := newHarness(t)
 	h.processor.Sender = NewResendSender("re_test", &url.URL{Scheme: "http", Host: "127.0.0.1:1", Path: "/"}, 1000, time.Second)
-	if got := h.process(t, signedUpCall("m-1")); got != OutcomeNotSent {
+	if got := h.process(t, agentCall()); got != OutcomeNotSent {
 		t.Fatalf("got %s, want not_sent", got)
 	}
-	if _, result, err := h.processor.Ledger.Claim(context.Background(), SendKey(userID, EventSignedUp, onceKey)); err != nil || result != Claimed {
+	if _, result, err := h.processor.Ledger.Claim(context.Background(), SendKey(userID, EventAgentConnected, onceKey)); err != nil || result != Claimed {
 		t.Fatalf("the claim was not released: %v %v", result, err)
 	}
 }
@@ -612,7 +623,7 @@ func (failingLookup) Lookup(context.Context, string) (string, bool, error) {
 func TestProcess_LookupErrorIsRetriedAndNotQuoted(t *testing.T) {
 	h := newHarness(t)
 	h.processor.Contacts = failingLookup{}
-	if got := h.process(t, signedUpCall("m-1")); got != OutcomeLookupError || got.HTTPStatus() != http.StatusServiceUnavailable {
+	if got := h.process(t, agentCall()); got != OutcomeLookupError || got.HTTPStatus() != http.StatusServiceUnavailable {
 		t.Fatalf("got %s", got)
 	}
 	if strings.Contains(h.logs.String(), userID) || !strings.Contains(h.logs.String(), "NotFound") {
