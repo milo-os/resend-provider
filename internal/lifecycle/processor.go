@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"regexp"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -22,6 +23,9 @@ const (
 	// domains. It is neither a miss nor recorded, so a later call sends if
 	// the list is widened.
 	OutcomeRecipientNotAllowed Outcome = "recipient_not_allowed"
+	// OutcomeMachineAccount is a call made by a machine account, such as a CI
+	// pipeline. It has no one to email, so it is ignored and isn't a miss.
+	OutcomeMachineAccount Outcome = "machine_account"
 	// OutcomeParked is a call stored until its person has a usable Contact and
 	// the event it follows is long enough ago.
 	OutcomeParked Outcome = "parked"
@@ -226,8 +230,8 @@ type Processor struct {
 	// RetryAmbiguous releases the claim after a send whose outcome is
 	// unknown, such as a Resend 5xx, so RudderStack retries it under the
 	// same Idempotency-Key. When false, such a send counts as sent and as a
-	// miss, as does one of an event that others follow. Set it only once
-	// staging shows Resend honours the key.
+	// miss, as one of payment_step.done always does. Set it only once staging
+	// shows Resend honours the key.
 	RetryAmbiguous bool
 	// GiveUpAfter is how long after a call's first failed attempt the intake
 	// stops asking RudderStack to retry it, answers 200 and counts the miss.
@@ -405,22 +409,7 @@ func (p *Processor) process(
 
 	contactID, found, err := p.Contacts.Lookup(ctx, call.UserID)
 	if err != nil {
-		if errors.Is(err, ErrRecipientNotAllowed) {
-			log.Info("Skipped a person outside the allowed recipient domains")
-			return OutcomeRecipientNotAllowed
-		}
-		if errors.Is(err, ErrUserNotFound) {
-			log.Info("No such user; asking RudderStack to retry")
-			return OutcomeNoUser
-		}
-		if errors.Is(err, ErrRateLimited) {
-			// The Resend contact read hit the limit: a 429, never given up.
-			log.Info("Resend rate limit reached reading the contact")
-			return p.retryLater(ctx, log, call, plan, key, OutcomeRateLimited, parkedAt)
-		}
-		log.Info("Failed to look up the person's Contact", "source", lookupErrorSource(err),
-			"reason", lookupErrorReason(err))
-		return p.retryLater(ctx, log, call, plan, key, OutcomeLookupError, parkedAt)
+		return p.lookupFailed(ctx, log, call, plan, key, parkedAt, err)
 	}
 	if !found || held {
 		return p.park(ctx, log, call, key)
@@ -438,7 +427,7 @@ func (p *Processor) process(
 	case InFlight:
 		return OutcomeInFlight
 	case StaleClaim:
-		log.Info("A send claimed over five minutes ago never finished; counting it as sent")
+		log.Info("An earlier send never finished or stayed unclear; counting it as sent")
 		p.recordMessage(ctx, log, call)
 		return OutcomeStaleClaim
 	}
@@ -495,9 +484,11 @@ func (p *Processor) process(
 		log.Error(sendErr, "Resend rejected the event")
 		p.recordMessage(writeCtx, log, call)
 		return OutcomeRejected
-	case p.RetryAmbiguous && !isFollowed(plan.Event):
-		// One that others follow must stay on record, since Resend may have
-		// it, and parking it could outlast the Idempotency-Key.
+	case p.RetryAmbiguous && plan.Event != EventPaymentStepDone:
+		if isFollowed(plan.Event) {
+			// Resend may have it, so the events after it must still see it.
+			claim = claim.unclear(p.now())
+		}
 		p.release(writeCtx, log, claim)
 		log.Error(sendErr, "The send may have failed; asking RudderStack to retry under the same Idempotency-Key")
 		return OutcomeResendError
@@ -508,6 +499,32 @@ func (p *Processor) process(
 		p.recordMessage(writeCtx, log, call)
 		return OutcomeAmbiguous
 	}
+}
+
+// lookupFailed is the outcome of a call whose person couldn't be looked up.
+func (p *Processor) lookupFailed(
+	ctx context.Context, log logr.Logger, call Call, plan Plan, key string, parkedAt time.Time, err error,
+) Outcome {
+	if errors.Is(err, ErrRecipientNotAllowed) {
+		log.Info("Skipped a person outside the allowed recipient domains")
+		return OutcomeRecipientNotAllowed
+	}
+	if errors.Is(err, ErrUserNotFound) && isMachineAccountID(call.UserID) {
+		log.Info("Ignored a call made by a machine account")
+		return OutcomeMachineAccount
+	}
+	if errors.Is(err, ErrUserNotFound) {
+		log.Info("No such user; asking RudderStack to retry")
+		return OutcomeNoUser
+	}
+	if errors.Is(err, ErrRateLimited) {
+		// The Resend contact read hit the limit: a 429, never given up.
+		log.Info("Resend rate limit reached reading the contact")
+		return p.retryLater(ctx, log, call, plan, key, OutcomeRateLimited, parkedAt)
+	}
+	log.Info("Failed to look up the person's Contact", "source", lookupErrorSource(err),
+		"reason", lookupErrorReason(err))
+	return p.retryLater(ctx, log, call, plan, key, OutcomeLookupError, parkedAt)
 }
 
 // retryLater is the answer to a call that failed in a way a retry can fix. A
@@ -597,6 +614,16 @@ func (p *Processor) release(ctx context.Context, log logr.Logger, claim Claim) {
 		log.Error(err, "Failed to release a claim after a failed send")
 		p.Metrics.Misses.WithLabelValues(missReleaseFailed).Inc()
 	}
+}
+
+// machineAccountID is the form of a Milo ServiceAccount's UID, which is the
+// userId of its calls. A person's is their User's name, all digits.
+var machineAccountID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+
+// isMachineAccountID reports whether userID has a machine account's form. Ask
+// only about an ID no User has, so that no person's call is ever ignored.
+func isMachineAccountID(userID string) bool {
+	return machineAccountID.MatchString(userID)
 }
 
 // lookupErrorSource says which read failed. Neither the source nor the

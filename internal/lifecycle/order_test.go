@@ -388,18 +388,116 @@ func (outsideLimit) Lookup(context.Context, string) (string, bool, error) {
 	return "", false, ErrRecipientNotAllowed
 }
 
-// An unclear send of an event that others follow stays on record even when
-// unclear sends are retried, so the others still wait for it.
-func TestOrder_UnclearSendStaysOnRecord(t *testing.T) {
-	h := newHarness(t, http.StatusInternalServerError, http.StatusInternalServerError)
-	h.processor.Now = func() time.Time { return h.now }
+// newUnclearHarness is a harness that retries unclear sends, and whose sends
+// get these answers first.
+func newUnclearHarness(t *testing.T, statuses ...int) (*harness, *timeline) {
+	t.Helper()
+	h := newGiveUpHarness(t)
+	h.approve(contacts{userID: "contact-1"})
+	h.resend.statuses = statuses
 	h.processor.RetryAmbiguous = true
-	tl := &timeline{h: h}
+	return h, &timeline{h: h}
+}
+
+// An unclear payment_step.done counts as sent even when unclear sends are
+// retried, and so does an unclear sign-up when they aren't.
+func TestOrder_UnclearSendCountsAsSent(t *testing.T) {
+	h, tl := newUnclearHarness(t, http.StatusInternalServerError, http.StatusInternalServerError)
+	h.processor.RetryAmbiguous = false
 	tl.process(t, signedUpCall("m-1"), OutcomeAmbiguous)
-	tl.process(t, track("Invitation Accepted", "m-2"), OutcomeParked)
+	tl.process(t, signedUpCall("m-1"), OutcomeDuplicate)
+	h.processor.RetryAmbiguous = true
 	h.now = h.now.Add(followGap)
-	tl.process(t, track("Default Payment Method Saved", "m-3"), OutcomeAmbiguous)
+	tl.process(t, track("Invitation Accepted", "m-2"), OutcomeAmbiguous)
 	tl.process(t, track("Proxy Added", "m-4"), OutcomeParked)
+	tl.run(followGap + time.Minute)
+	tl.expect(t, EventResourceCreated)
+	if got := h.misses(OutcomeAmbiguous); got != 2 {
+		t.Fatalf("%v ambiguous misses, want 2", got)
+	}
+}
+
+// RudderStack's retry of an unclear sign-up is sent under the same key, and
+// payment_step.done waits for it, however long it has waited before.
+func TestOrder_UnclearSignUpIsRetriedFirst(t *testing.T) {
+	const unclear = http.StatusInternalServerError
+	for name, waited := range map[string]time.Duration{"done comes after": -1, "done waited 3 hours": signUpWait - time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			h, tl := newUnclearHarness(t, unclear, unclear)
+			done := track("Default Payment Method Saved", "m-2")
+			if waited > 0 {
+				tl.process(t, done, OutcomeParked)
+				tl.run(waited)
+			}
+			tl.process(t, signedUpCall("m-1"), OutcomeResendError)
+			if waited < 0 {
+				tl.process(t, done, OutcomeParked)
+			}
+			tl.run(time.Hour)
+			h.restart(t)
+			h.processor.RetryAmbiguous = true
+			tl.process(t, signedUpCall("m-1"), OutcomeResendError)
+			tl.run(50 * time.Minute)
+			tl.process(t, signedUpCall("m-1"), OutcomeSent)
+			tl.process(t, signedUpCall("m-1"), OutcomeDuplicate)
+			tl.run(followGap + time.Minute)
+			tl.expect(t, EventSignedUp, EventPaymentStepDone)
+			if key := h.resend.sends[0].idempotencyKey; key != SendKey(userID, EventSignedUp, onceKey) {
+				t.Errorf("Idempotency-Key = %s", key)
+			}
+			if got := h.misses(OutcomeAmbiguous); got != 0 {
+				t.Errorf("%v ambiguous misses, want none", got)
+			}
+		})
+	}
+}
+
+// A retry that fails another way leaves the sign-up on record as unclear, and
+// its parked copy is sent by the sweep.
+func TestOrder_UnclearSignUpThenRateLimited(t *testing.T) {
+	_, tl := newUnclearHarness(t, http.StatusInternalServerError, http.StatusTooManyRequests)
+	tl.process(t, signedUpCall("m-1"), OutcomeResendError)
+	tl.process(t, track("Default Payment Method Saved", "m-2"), OutcomeParked)
+	tl.process(t, signedUpCall("m-1"), OutcomeParked)
+	entry, found, err := tl.h.processor.Order.ledgerEntry(context.Background(), SendKey(userID, EventSignedUp, onceKey))
+	if err != nil || !found || entry.State != stateUnclear {
+		t.Fatalf("ledger has %+v, %v, %v; want it unclear", entry, found, err)
+	}
+	tl.run(20 * time.Minute)
+	tl.expect(t, EventSignedUp, EventPaymentStepDone)
+}
+
+// Once retries are over, no copy of the sign-up is sent, so it can neither
+// follow payment_step.done nor outlast the Idempotency-Key.
+func TestOrder_UnclearSignUpNeverSettled(t *testing.T) {
+	h, tl := newUnclearHarness(t, http.StatusInternalServerError)
+	tl.process(t, signedUpCall("m-1"), OutcomeResendError)
+	tl.process(t, track("Default Payment Method Saved", "m-2"), OutcomeParked)
+	tl.run(unclearRetryFor + 5*time.Minute)
+	if len(tl.seen) != 0 {
+		t.Fatalf("sent %v while the sign-up could still be retried", tl.seen)
+	}
+	tl.run(2 * time.Minute)
+	tl.expect(t, EventPaymentStepDone)
+	tl.process(t, signedUpCall("m-3"), OutcomeStaleClaim)
+	tl.process(t, signedUpCall("m-4"), OutcomeDuplicate)
+	tl.expect(t, EventPaymentStepDone)
+	if got := h.misses(OutcomeStaleClaim); got != 1 {
+		t.Fatalf("%v stale claims, want 1", got)
+	}
+}
+
+// Only one of several retries at once claims an unclear sign-up.
+func TestOrder_UnclearSignUpIsClaimedOnce(t *testing.T) {
+	h, tl := newUnclearHarness(t, http.StatusInternalServerError)
+	tl.process(t, signedUpCall("m-1"), OutcomeResendError)
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() { h.processor.Process(context.Background(), h.log, signedUpCall("m-1")) })
+	}
+	wg.Wait()
+	tl.note()
+	tl.expect(t, EventSignedUp)
 }
 
 // An event that fails in a way a retry can fix is parked if others follow it,

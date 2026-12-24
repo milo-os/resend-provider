@@ -198,11 +198,12 @@ func (m *MiloContacts) userEmail(ctx context.Context, userID string) (email stri
 		return "", false, ErrUserNotFound
 	}
 	user := &iamv1alpha1.User{}
-	if err := m.Users.Get(ctx, client.ObjectKey{Name: userID}, user); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", false, ErrUserNotFound
-		}
+	exists, err := m.getLive(ctx, userID, user)
+	if err != nil {
 		return "", false, fmt.Errorf("reading the user: %w", err)
+	}
+	if !exists {
+		return "", false, ErrUserNotFound
 	}
 	return user.Spec.Email, user.Spec.Email != "", nil
 }

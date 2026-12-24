@@ -8,7 +8,7 @@ what it would send and needs neither NATS, Milo nor a Resend key. With a
 
 | Answer | When |
 |---|---|
-| 200 | Calls handled: sent, already sent, [parked](#parking) until they can be sent, with no Resend output, outside the recipient limit, or given up and counted as missed |
+| 200 | Calls handled: sent, already sent, [parked](#parking) until they can be sent, with no Resend output, made by a machine account, outside the recipient limit, or given up and counted as missed |
 | 400 | Body isn't JSON, or a call has no `type` |
 | 401 | No accepted bearer token |
 | 404 / 405 | Another path, or a method other than POST |
@@ -16,7 +16,7 @@ what it would send and needs neither NATS, Milo nor a Resend key. With a
 | 415 | Content type isn't `application/json` |
 | 422 | Resend refused an event for good; counted as a miss |
 | 429 | Over 20 authenticated requests per second (burst 100), over the intake's share of Resend's limit, or a body that ran past 10 seconds before reaching some of its calls |
-| 503 | Retry: no User has the call's user ID, there is no room to park the call, another worker holds the send, the ledger or Milo is unreachable, or Resend failed before taking the event |
+| 503 | Retry: no User has the call's user ID and it isn't a machine account's, there is no room to park the call, another worker holds the send, the ledger or Milo is unreachable, or Resend failed before taking the event |
 
 A body is answered with the worst of its calls' answers, so one call to
 retry makes RudderStack retry the body. Calls already sent are then skipped.
@@ -43,7 +43,7 @@ parked it.
 | `resend_provider_lifecycle_requests_total` | `code` |
 | `resend_provider_lifecycle_calls_total` | `type`, `result` (`mapped`, `ignored`, `anonymous`) |
 | `resend_provider_lifecycle_events_total` | `event`, `dry_run` |
-| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` (`recipient_not_allowed` for a person outside the recipient limit, `parked_lookup_error` for a [parked](#parking) person who can't be looked up; `parked_expired`, `parked_not_approved`, `parked_unverified` and `parked_user_deleted` for a parked call that ends unsent) |
+| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` (`recipient_not_allowed` for a person outside the recipient limit, `machine_account` for a call no person made, `parked_lookup_error` for a [parked](#parking) person who can't be looked up; `parked_expired`, `parked_not_approved`, `parked_unverified` and `parked_user_deleted` for a parked call that ends unsent) |
 | `resend_provider_lifecycle_misses_total` | `reason` (`stale_claim`, `ambiguous`, `rejected`, `invalid`, `release_failed`, `gave_up`, `parked_expired`) |
 | `resend_provider_lifecycle_gave_up_total` | `outcome` that kept failing |
 | `resend_provider_lifecycle_retries_untracked_total` | |
@@ -73,6 +73,13 @@ calls name the person who made the request, so nobody can end someone else's
 reminder. Some events also wait for another; see
 [Order of events](#order-of-events).
 
+Machine accounts, such as a CI pipeline that creates a resource, have no one to
+email. Their `userId` is their ServiceAccount's UID, a UUID, where a person's is
+their User's name, all digits. A call is ignored, and isn't a miss, only when
+Milo says no User has its ID and the ID is a UUID, so a person's call is never
+dropped. While Milo can't be read, it is handled like any other. A dry run
+doesn't tell machine accounts apart.
+
 The person is found through the Milo Contact for their own address. Any
 Contact may name a User: Milo's admission only checks that the User exists,
 whatever the namespace or caller. But Milo keeps Contact emails unique, and
@@ -85,7 +92,8 @@ other address is ignored. A User without an email, no match or more
 than one, and a Contact whose current spec the Contact controller hasn't
 handled yet (during an email change its Resend contact can still be the old
 address's) all count as no usable Contact yet, and the call is
-[parked](#parking). A missing User is retried instead. Before sending,
+[parked](#parking). A missing User is retried instead, unless it is a machine
+account. Before sending,
 the intake reads the Resend contact and checks that it holds the User's
 current address: the Contact's condition alone can't show that, since the
 contact webhook stamps it with the current generation when it confirms an
@@ -117,7 +125,7 @@ it as sent and as a miss:
 
 - a claim still pending after 5 minutes, left by a crash;
 - a Resend 5xx answer or a timeout after the request left, unless
-  `--retry-ambiguous-sends` is on and no other event follows this one;
+  `--retry-ambiguous-sends` is on and the event isn't `payment_step.done`;
 - a claim a failed send couldn't release, which no retry can then send.
 
 Answers that show nothing was sent are retried, by RudderStack or, for an event
@@ -136,7 +144,8 @@ call that keeps getting a 5xx answer is given up `--give-up-after` (default
 backoff) after the intake's first retry answer for it: the intake answers
 200, counts `misses{reason="gave_up"}` and `gave_up_total` by the failing
 outcome, and records the message so later copies are skipped. Each lost
-event is counted once, however many calls for it are given up; the later
+event is counted once, except an unclear sign-up (see
+[Order of events](#order-of-events)), however many calls for it are given up; the later
 ones are `gave_up_again`. A 429 is never given up, but starts the clock.
 
 The clock starts at the intake's first retry answer, so a call RudderStack
@@ -202,9 +211,21 @@ an event is held until at least 5 minutes after the one it follows was sent:
   on record, and the events above don't wait for it.
 - **When the order can't be read,** nothing is sent: a live call gets 503, and
   a parked one stays.
-- **Unclear sends:** an unclear `user.signed_up` or `payment_step.done` always
-  counts as sent and as a miss, even with `--retry-ambiguous-sends` on, so that
-  the event after it still waits.
+- **Unclear sends:** an unclear `payment_step.done` always counts as sent and as
+  a miss. So does an unclear `user.signed_up`, unless
+  `--retry-ambiguous-sends` is on and the sweep didn't send it. Then:
+  - RudderStack retries it under the same `Idempotency-Key`, until the intake
+    gives it up after `--give-up-after`. The ledger keeps it on record, so
+    `payment_step.done` waits until 5 minutes after a retry is sent.
+  - Nothing sends it later than 3 hours after the first unclear send. If it
+    still isn't settled then, `payment_step.done` goes 5 minutes later, and a
+    later sign-up call counts as a `stale_claim` miss, even if the sign-up was
+    already given up.
+  - After the flag is turned off, one that is already unclear can still be
+    sent again in those 3 hours.
+  - An image from before this change doesn't wait for one. With the flag on,
+    don't roll back and forward again within 3 hours, or `payment_step.done`
+    can go first.
 - **Expiry:** an event held for a person who can be emailed doesn't expire while
   it waits.
 
@@ -265,11 +286,11 @@ for [another event](#order-of-events) are parked the same way.
   bucket's 16 MiB, which NATS enforces. When either is reached, new calls get
   503. RudderStack retries them, and one that never fits is given up and
   counted as `gave_up_total{outcome="park_full"}`.
-- **A User that doesn't exist** is never parked, so made-up user IDs can't
-  fill the bucket. The call gets 503 and is given up as
+- **A User that doesn't exist** and isn't a machine account is never parked, so
+  made-up user IDs can't fill the bucket. The call gets 503 and is given up as
   `gave_up_total{outcome="no_user"}`. While Milo can't be read, a sign-up or
   `payment_step.done` is parked unchecked, and dropped as `parked_user_deleted`
-  if Milo then shows no such User.
+  if Milo then shows no such User, as for a machine account.
 
 Besides the misses, alert on:
 
@@ -297,9 +318,21 @@ sweep instead, which also shows an outage of Resend while only one person
 waits. Two or more such people do hold it back whenever nobody else is sent, so
 its alert can then stay on until they are sent or expire.
 
-Restoring `lifecycle-sent` from a backup older than `lifecycle-parked` can
-send an event twice, because an entry can outlive the record that it was
-sent. Restore the two together, or purge the parked entries.
+A restored `lifecycle-sent` has no record of events sent since the backup, so
+any of them that is parked is sent again. Restoring `lifecycle-parked` from the
+same backup doesn't help: it parks them again. Whenever you restore
+`lifecycle-sent`:
+
+1. Set `replicas` to 0 in the manifests the intake is deployed from, and wait
+   until no pod is left. Flux undoes a `kubectl scale`, which could start the
+   intake before the purge. Don't use a dry run, which answers 200 and drops
+   every call. RudderStack retries a call for 3 hours, so finish within that.
+2. Purge the parked calls before it starts again, whether or not you restored
+   them too. [Turning it off](#turning-it-off) has the command.
+
+The purge loses every event that was waiting, uncounted. It doesn't cover new
+calls: someone who repeats something they first did after the backup can still
+get that event twice.
 
 ## Limiting who is emailed
 
@@ -329,8 +362,9 @@ A skip isn't a miss, so it fires no alert. It isn't recorded in the ledger
 either, so if the list is widened, later events for that person are sent. A
 skipped event itself is sent only if RudderStack delivers it again.
 
-A User that is missing or can't be read is still retried, and can be given up
-as a miss, because their domain is unknown. One with no email is parked.
+A User that is missing or can't be read is still retried, unless it is a
+machine account, and can be given up as a miss, because their domain is
+unknown. One with no email is parked.
 
 The limit is checked again when a parked call is sent. A person who leaves the
 allowed domains before having a Contact is skipped only once they have one;
@@ -540,8 +574,12 @@ the bucket's TTL drops them 30 days after they were parked, uncounted.
    a NATS identity allowed to:
 
    ```sh
-   nats stream purge KV_lifecycle-parked --force
+   nats request '$JS.API.STREAM.PURGE.KV_lifecycle-parked' ""
    ```
+
+   The reply must say `"success":true`; the command exits 0 even when NATS
+   refuses. `nats stream purge --force` still asks for confirmation on a
+   bucket, so it fails without a terminal, as in a pod.
 
    Those events are never sent and not counted as missed. Calls left in place
    are sent, or expire, once the intake is live again.

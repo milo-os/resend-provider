@@ -18,6 +18,11 @@ import (
 // assumed to have happened.
 const StaleClaimAfter = 5 * time.Minute
 
+// unclearRetryFor is how long after a first unclear send the key may be claimed
+// again to retry it: as long as RudderStack retries a call, and well within the
+// 24 hours Resend keeps an Idempotency-Key.
+const unclearRetryFor = 3 * time.Hour
+
 // ClaimResult is the outcome of claiming a send.
 type ClaimResult int
 
@@ -29,8 +34,9 @@ const (
 	// InFlight means another caller claimed it within StaleClaimAfter and
 	// hasn't finished. The caller should retry later.
 	InFlight
-	// StaleClaim means a claim older than StaleClaimAfter never finished. It
-	// is now recorded as sent, and this send is skipped: possibly a miss.
+	// StaleClaim means a claim older than StaleClaimAfter never finished, or
+	// an unclear send wasn't settled within unclearRetryFor. It is now
+	// recorded as sent, and this send is skipped: possibly a miss.
 	StaleClaim
 )
 
@@ -38,17 +44,33 @@ const (
 type Claim struct {
 	key      string
 	revision uint64
+	// unclearSince is when an earlier send under this key first ended
+	// unclear, zero if none did.
+	unclearSince time.Time
+}
+
+// unclear is the claim once its send ended unclear: Release then keeps the key
+// on record, so events that follow still wait while the send is retried.
+func (c Claim) unclear(now time.Time) Claim {
+	if c.unclearSince.IsZero() {
+		c.unclearSince = now.UTC()
+	}
+	return c
 }
 
 // ledgerEntry is the value of a sent key.
 type ledgerEntry struct {
 	State string    `json:"state"`
 	At    time.Time `json:"at"`
+	// UnclearSince is Claim.unclearSince.
+	UnclearSince time.Time `json:"unclearSince,omitzero"`
 }
 
 const (
 	statePending = "pending"
 	stateSent    = "sent"
+	// stateUnclear is a send that may have happened and may be claimed again.
+	stateUnclear = "unclear"
 )
 
 // Ledger records which lifecycle events were sent to whom, in NATS KV, so
@@ -202,7 +224,14 @@ func (l *Ledger) Claim(ctx context.Context, key string) (Claim, ClaimResult, err
 		if existing.State == stateSent {
 			return Claim{}, AlreadySent, nil
 		}
-		if l.now().Sub(existing.At) < StaleClaimAfter {
+		if existing.State == stateUnclear && l.now().Sub(existing.UnclearSince) < unclearRetryFor {
+			claim, err := l.reclaim(ctx, key, existing.UnclearSince, entry.Revision())
+			if errors.Is(err, jetstream.ErrKeyExists) {
+				continue
+			}
+			return claim, Claimed, err
+		}
+		if existing.State != stateUnclear && l.now().Sub(existing.At) < StaleClaimAfter {
 			return Claim{}, InFlight, nil
 		}
 		if l.beforeSettle != nil {
@@ -223,6 +252,20 @@ func (l *Ledger) Claim(ctx context.Context, key string) (Claim, ClaimResult, err
 	return Claim{}, InFlight, nil
 }
 
+// reclaim takes a key whose send ended unclear, to retry it. It fails with
+// ErrKeyExists if the key changed since revision.
+func (l *Ledger) reclaim(ctx context.Context, key string, since time.Time, revision uint64) (Claim, error) {
+	pending, err := json.Marshal(ledgerEntry{State: statePending, At: l.now().UTC(), UnclearSince: since})
+	if err != nil {
+		return Claim{}, err
+	}
+	revision, err = l.Sent.Update(ctx, key, pending, revision)
+	if err != nil {
+		return Claim{}, fmt.Errorf("claiming an unclear send again: %w", err)
+	}
+	return Claim{key: key, revision: revision, unclearSince: since}, nil
+}
+
 // MarkSent records that the claimed send happened.
 func (l *Ledger) MarkSent(ctx context.Context, claim Claim) error {
 	sent, err := json.Marshal(ledgerEntry{State: stateSent, At: l.now().UTC()})
@@ -235,8 +278,21 @@ func (l *Ledger) MarkSent(ctx context.Context, claim Claim) error {
 	return nil
 }
 
-// Release gives up a claim whose send failed, so a retry can send.
+// Release gives up a claim whose send failed, so a retry can send. If a send
+// under the key ended unclear, now or before, the key stays on record as that.
 func (l *Ledger) Release(ctx context.Context, claim Claim) error {
+	if !claim.unclearSince.IsZero() {
+		unclear, err := json.Marshal(ledgerEntry{
+			State: stateUnclear, At: l.now().UTC(), UnclearSince: claim.unclearSince,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := l.Sent.Update(ctx, claim.key, unclear, claim.revision); err != nil {
+			return fmt.Errorf("releasing a claim: %w", err)
+		}
+		return nil
+	}
 	if err := l.Sent.Delete(ctx, claim.key, jetstream.LastRevision(claim.revision)); err != nil {
 		return fmt.Errorf("releasing a claim: %w", err)
 	}
