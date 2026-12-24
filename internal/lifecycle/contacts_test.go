@@ -212,6 +212,77 @@ func inState(status, access iamv1alpha1.PlatformAccessState) []client.Object {
 	}}
 }
 
+// awaitingVerification is testUser approved but given no Contact, as Milo
+// reports it.
+func awaitingVerification(state iamv1alpha1.EmailVerificationState) []client.Object {
+	objs := inState("Approved", "Approved")
+	user := objs[0].(*iamv1alpha1.User)
+	user.Status.EmailVerification = state
+	meta.SetStatusCondition(&user.Status.Conditions, metav1.Condition{
+		Type: "ContactSynced", Status: metav1.ConditionFalse, Reason: "AwaitingEmailVerification",
+	})
+	return objs
+}
+
+// failingUserGets fails User reads after the first few.
+type failingUserGets struct {
+	client.Reader
+	after int
+}
+
+func (f *failingUserGets) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*iamv1alpha1.User); ok {
+		if f.after--; f.after < 0 {
+			return errors.New("refused")
+		}
+	}
+	return f.Reader.Get(ctx, key, obj, opts...)
+}
+
+// Only Milo saying both that the address is unverified and that it withholds
+// the Contact for that counts.
+func TestPeople_Unverified(t *testing.T) {
+	// with is an approved User with this verification state and condition.
+	with := func(state iamv1alpha1.EmailVerificationState, status metav1.ConditionStatus, reason string) []client.Object {
+		objs := awaitingVerification(state)
+		user := objs[0].(*iamv1alpha1.User)
+		user.Status.Conditions = nil
+		if reason != "" {
+			meta.SetStatusCondition(&user.Status.Conditions,
+				metav1.Condition{Type: "ContactSynced", Status: status, Reason: reason})
+		}
+		return objs
+	}
+	for name, tc := range map[string]struct {
+		objs    []client.Object
+		want    bool
+		wantErr bool
+	}{
+		"unverified":                     {objs: awaitingVerification("Unverified"), want: true},
+		"not synced yet":                 {objs: awaitingVerification("")},
+		"unknown value":                  {objs: awaitingVerification("Other")},
+		"verified just now":              {objs: awaitingVerification("Verified")},
+		"older Milo, sync failed":        {objs: with("Unverified", metav1.ConditionFalse, "SyncFailed")},
+		"older Milo, Contact stuck":      {objs: with("Unverified", metav1.ConditionTrue, "SyncedWithContact")},
+		"older Milo, nothing said":       {objs: with("Unverified", "", "")},
+		"Milo without the field":         {objs: inState("Approved", "Approved")},
+		"suspended, so not the approval": {objs: with("Unverified", metav1.ConditionFalse, "AwaitingPlatformAccessApproval")},
+		"missing user":                   {wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := newLookup(t, tc.objs...).Unverified(context.Background(), testUser)
+			if got != tc.want || (err != nil) != tc.wantErr {
+				t.Fatalf("Unverified = %v, %v; want %v, error %v", got, err, tc.want, tc.wantErr)
+			}
+		})
+	}
+	lookup := newLookup(t, awaitingVerification("Unverified")...)
+	lookup.Users = failingGet{lookup.Users, "User", pathNotFound}
+	if got, err := lookup.Unverified(context.Background(), testUser); got || err == nil {
+		t.Fatalf("failed read: Unverified = %v, %v", got, err)
+	}
+}
+
 // deletingUser is testUser held by a finalizer after being deleted.
 func deletingUser() *iamv1alpha1.User {
 	user := miloUser(personAddress)

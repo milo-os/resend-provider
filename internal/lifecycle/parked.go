@@ -12,7 +12,7 @@ import (
 )
 
 // ParkedFor is how long a parked call waits for its person's Contact before
-// it is dropped, and counted as missed unless they were never approved.
+// it is dropped, and counted as missed unless Milo shows why there is none.
 const ParkedFor = 14 * 24 * time.Hour
 
 // MinParkedTTL is the shortest TTL the parked bucket may have. NATS drops

@@ -34,13 +34,16 @@ type ReadyUsers interface {
 }
 
 // People reads what became of a person from Milo, live. An error means it
-// can't be told, never that they were deleted or not approved.
+// can't be told, never that they were deleted, not approved or unverified.
 type People interface {
 	// UserDeleted reports whether the User is gone for good.
 	UserDeleted(ctx context.Context, userID string) (bool, error)
 	// NeverApproved reports whether Milo shows that the User has not been
 	// approved, now or before.
 	NeverApproved(ctx context.Context, userID string) (bool, error)
+	// Unverified reports whether Milo shows that the User was approved but
+	// gets no Contact because their address isn't verified.
+	Unverified(ctx context.Context, userID string) (bool, error)
 }
 
 // RunParked sends and expires parked calls, now and every minute, until ctx
@@ -247,17 +250,23 @@ func (p *Processor) expiryOutcome(ctx context.Context, log logr.Logger, entry Pa
 	if err == nil && deleted {
 		return OutcomeParkedUserDeleted
 	}
-	neverApproved := false
+	neverApproved, unverified := false, false
 	if err == nil {
 		neverApproved, err = p.People.NeverApproved(ctx, entry.User)
 	}
+	if err == nil && !neverApproved {
+		unverified, err = p.People.Unverified(ctx, entry.User)
+	}
 	if err != nil {
-		log.Info("Can't tell whether the person of an expiring call was approved; counting it as missed",
+		log.Info("Can't tell why the person of an expiring call never became ready; counting it as missed",
 			"parkedIdHash", p.LogIDs.ID(entry.Key), "reason", lookupErrorReason(err))
 		return OutcomeParkedExpired
 	}
 	if neverApproved {
 		return OutcomeParkedNotApproved
+	}
+	if unverified {
+		return OutcomeParkedUnverified
 	}
 	return OutcomeParkedExpired
 }
