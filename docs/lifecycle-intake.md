@@ -8,7 +8,7 @@ what it would send and needs neither NATS, Milo nor a Resend key. With a
 
 | Answer | When |
 |---|---|
-| 200 | Calls handled: sent, already sent, [parked](#parking) until they can be sent, with no Resend output, outside the recipient limit, or given up and counted as missed |
+| 200 | Calls handled: sent, already sent, [parked](#parking) until they can be sent, with no Resend output, made by a machine account, outside the recipient limit, or given up and counted as missed |
 | 400 | Body isn't JSON, or a call has no `type` |
 | 401 | No accepted bearer token |
 | 404 / 405 | Another path, or a method other than POST |
@@ -16,7 +16,7 @@ what it would send and needs neither NATS, Milo nor a Resend key. With a
 | 415 | Content type isn't `application/json` |
 | 422 | Resend refused an event for good; counted as a miss |
 | 429 | Over 20 authenticated requests per second (burst 100), over the intake's share of Resend's limit, or a body that ran past 10 seconds before reaching some of its calls |
-| 503 | Retry: no User has the call's user ID, there is no room to park the call, another worker holds the send, the ledger or Milo is unreachable, or Resend failed before taking the event |
+| 503 | Retry: no User has the call's user ID and it isn't a machine account's, there is no room to park the call, another worker holds the send, the ledger or Milo is unreachable, or Resend failed before taking the event |
 
 A body is answered with the worst of its calls' answers, so one call to
 retry makes RudderStack retry the body. Calls already sent are then skipped.
@@ -43,7 +43,7 @@ parked it.
 | `resend_provider_lifecycle_requests_total` | `code` |
 | `resend_provider_lifecycle_calls_total` | `type`, `result` (`mapped`, `ignored`, `anonymous`) |
 | `resend_provider_lifecycle_events_total` | `event`, `dry_run` |
-| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` (`recipient_not_allowed` for a person outside the recipient limit, `parked_lookup_error` for a [parked](#parking) person who can't be looked up; `parked_expired`, `parked_not_approved`, `parked_unverified` and `parked_user_deleted` for a parked call that ends unsent) |
+| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` (`recipient_not_allowed` for a person outside the recipient limit, `machine_account` for a call no person made, `parked_lookup_error` for a [parked](#parking) person who can't be looked up; `parked_expired`, `parked_not_approved`, `parked_unverified` and `parked_user_deleted` for a parked call that ends unsent) |
 | `resend_provider_lifecycle_misses_total` | `reason` (`stale_claim`, `ambiguous`, `rejected`, `invalid`, `release_failed`, `gave_up`, `parked_expired`) |
 | `resend_provider_lifecycle_gave_up_total` | `outcome` that kept failing |
 | `resend_provider_lifecycle_retries_untracked_total` | |
@@ -73,6 +73,13 @@ calls name the person who made the request, so nobody can end someone else's
 reminder. Some events also wait for another; see
 [Order of events](#order-of-events).
 
+Machine accounts, such as a CI pipeline that creates a resource, have no one to
+email. Their `userId` is their ServiceAccount's UID, a UUID, where a person's is
+their User's name, all digits. A call is ignored, and isn't a miss, only when
+Milo says no User has its ID and the ID is a UUID, so a person's call is never
+dropped. While Milo can't be read, it is handled like any other. A dry run
+doesn't tell machine accounts apart.
+
 The person is found through the Milo Contact for their own address. Any
 Contact may name a User: Milo's admission only checks that the User exists,
 whatever the namespace or caller. But Milo keeps Contact emails unique, and
@@ -85,7 +92,8 @@ other address is ignored. A User without an email, no match or more
 than one, and a Contact whose current spec the Contact controller hasn't
 handled yet (during an email change its Resend contact can still be the old
 address's) all count as no usable Contact yet, and the call is
-[parked](#parking). A missing User is retried instead. Before sending,
+[parked](#parking). A missing User is retried instead, unless it is a machine
+account. Before sending,
 the intake reads the Resend contact and checks that it holds the User's
 current address: the Contact's condition alone can't show that, since the
 contact webhook stamps it with the current generation when it confirms an
@@ -265,11 +273,11 @@ for [another event](#order-of-events) are parked the same way.
   bucket's 16 MiB, which NATS enforces. When either is reached, new calls get
   503. RudderStack retries them, and one that never fits is given up and
   counted as `gave_up_total{outcome="park_full"}`.
-- **A User that doesn't exist** is never parked, so made-up user IDs can't
-  fill the bucket. The call gets 503 and is given up as
+- **A User that doesn't exist** and isn't a machine account is never parked, so
+  made-up user IDs can't fill the bucket. The call gets 503 and is given up as
   `gave_up_total{outcome="no_user"}`. While Milo can't be read, a sign-up or
   `payment_step.done` is parked unchecked, and dropped as `parked_user_deleted`
-  if Milo then shows no such User.
+  if Milo then shows no such User, as for a machine account.
 
 Besides the misses, alert on:
 
@@ -329,8 +337,9 @@ A skip isn't a miss, so it fires no alert. It isn't recorded in the ledger
 either, so if the list is widened, later events for that person are sent. A
 skipped event itself is sent only if RudderStack delivers it again.
 
-A User that is missing or can't be read is still retried, and can be given up
-as a miss, because their domain is unknown. One with no email is parked.
+A User that is missing or can't be read is still retried, unless it is a
+machine account, and can be given up as a miss, because their domain is
+unknown. One with no email is parked.
 
 The limit is checked again when a parked call is sent. A person who leaves the
 allowed domains before having a Contact is skipped only once they have one;
