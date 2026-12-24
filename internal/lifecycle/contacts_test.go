@@ -156,9 +156,15 @@ func TestLookup_EmailChangeInProgress(t *testing.T) {
 	expectLookup(t, lookup, "resend-new", true)
 }
 
-// A missing User, or one without an address, has no Contact.
+// A missing User is an error of its own, so its calls are never parked. One
+// without an address has no Contact.
 func TestLookup_MissingOrEmptyUser(t *testing.T) {
-	expectLookup(t, newLookup(t, milocontact("milo-system", "user-person", personAddress, "r")), "", false)
+	missing := newLookup(t, milocontact("milo-system", "user-person", personAddress, "r"))
+	for _, user := range []string{testUser, ""} {
+		if _, found, err := missing.Lookup(context.Background(), user); found || !errors.Is(err, ErrUserNotFound) {
+			t.Fatalf("missing user: found=%v, err=%v", found, err)
+		}
+	}
 	expectLookup(t, newLookup(t, miloUser(""),
 		milocontact("milo-system", "user-person", personAddress, "r")), "", false)
 }
@@ -188,6 +194,55 @@ func TestLookup_TwoMatchesSendNothing(t *testing.T) {
 		milocontact("b", "two", personAddress, "r2"),
 	)
 	expectLookup(t, lookup, "", false)
+}
+
+// Only Users named by a live Contact with a current Resend contact are ready,
+// each once.
+func TestReadyUsers(t *testing.T) {
+	named := func(name, user, providerID string) *notificationmiloapiscomv1alpha1.Contact {
+		c := milocontact("milo-system", name, name+"@example.test", providerID)
+		c.Spec.SubjectRef.Name = user
+		return c
+	}
+	stale := named("stale", "stale", "r")
+	stale.Generation = 2
+	deleting := named("deleting", "deleting", "r")
+	now := metav1.Now()
+	deleting.DeletionTimestamp, deleting.Finalizers = &now, []string{"example.test/hold"}
+	newsletter := named("newsletter", "", "r")
+	newsletter.Spec.SubjectRef = nil
+	lookup := newLookup(t, named("a", "ready", "r1"), named("b", "ready", "r2"), named("c", "no-provider", ""),
+		stale, deleting, newsletter)
+	live := &liveMilo{Reader: lookup.Users}
+	lookup.Users = live
+	users, err := lookup.ReadyUsers(context.Background())
+	if err != nil || len(users) != 1 || users[0] != "ready" {
+		t.Fatalf("ReadyUsers = %v, %v; want only ready", users, err)
+	}
+	if live.lists != 1 || live.gets != 0 {
+		t.Fatalf("%d live lists and %d User reads, want one small list", live.lists, live.gets)
+	}
+}
+
+// liveMilo counts live reads, and accepts only a list of one Contact's
+// metadata.
+type liveMilo struct {
+	client.Reader
+	lists, gets int
+}
+
+func (l *liveMilo) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	l.gets++
+	return l.Reader.Get(ctx, key, obj, opts...)
+}
+
+func (l *liveMilo) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	options := (&client.ListOptions{}).ApplyOptions(opts)
+	if _, ok := list.(*metav1.PartialObjectMetadataList); !ok || options.Limit != 1 {
+		return errors.New("a live list must be of one item's metadata")
+	}
+	l.lists++
+	return l.Reader.List(ctx, list, opts...)
 }
 
 // The cache keeps a hash of the address, never the address, and still

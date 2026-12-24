@@ -22,6 +22,10 @@ const (
 	// domains. It is neither a miss nor recorded, so a later call sends if
 	// the list is widened.
 	OutcomeRecipientNotAllowed Outcome = "recipient_not_allowed"
+	// OutcomeParked is a call stored until its person has a usable Contact.
+	OutcomeParked Outcome = "parked"
+	// OutcomeAlreadyParked is a call for an event already parked.
+	OutcomeAlreadyParked Outcome = "already_parked"
 	// OutcomeStaleClaim, OutcomeAmbiguous, OutcomeRejected and
 	// OutcomeInvalid are misses: the person may not get the email. Each also
 	// counts in Misses.
@@ -30,7 +34,12 @@ const (
 	OutcomeRejected   Outcome = "rejected"
 	OutcomeInvalid    Outcome = "invalid"
 	// The rest ask RudderStack to retry.
-	OutcomeNoContact   Outcome = "no_contact"
+
+	// OutcomeNoUser is a user ID no User has. It isn't parked, so made-up IDs
+	// can't fill the store.
+	OutcomeNoUser Outcome = "no_user"
+	// OutcomeParkFull is a call there was no room to park.
+	OutcomeParkFull    Outcome = "park_full"
 	OutcomeInFlight    Outcome = "in_flight"
 	OutcomeRateLimited Outcome = "rate_limited"
 	OutcomeResendError Outcome = "resend_error"
@@ -47,6 +56,9 @@ const (
 	OutcomeGaveUpAgain       Outcome = "gave_up_again"
 	OutcomeLedgerUnavailable Outcome = "ledger_unavailable"
 	OutcomeLookupError       Outcome = "lookup_error"
+	// OutcomeParkedLookupError is a parked call whose person couldn't be
+	// looked up in a sweep. It is counted every sweep until they can be.
+	OutcomeParkedLookupError Outcome = "parked_lookup_error"
 )
 
 // HTTPStatus is the answer an outcome asks for. RudderStack retries 5xx and
@@ -55,8 +67,8 @@ func (o Outcome) HTTPStatus() int {
 	switch o {
 	case OutcomeRateLimited, OutcomeDeferred:
 		return http.StatusTooManyRequests
-	case OutcomeNoContact, OutcomeInFlight, OutcomeResendError, OutcomeLedgerUnavailable, OutcomeLookupError,
-		OutcomeNotSent:
+	case OutcomeNoUser, OutcomeParkFull, OutcomeInFlight, OutcomeResendError, OutcomeLedgerUnavailable,
+		OutcomeLookupError, OutcomeNotSent:
 		return http.StatusServiceUnavailable
 	case OutcomeRejected:
 		return http.StatusUnprocessableEntity
@@ -94,7 +106,7 @@ func WorstStatus(outcomes []Outcome) int {
 type ContactLookup interface {
 	// Lookup returns the Resend contact ID of the user's Contact. found is
 	// false when the user has no Contact yet, or its Resend contact isn't
-	// created yet.
+	// ready yet. A user that doesn't exist is ErrUserNotFound.
 	Lookup(ctx context.Context, userID string) (contactID string, found bool, err error)
 }
 
@@ -122,6 +134,10 @@ type SendMetrics struct {
 	// can never give up on them: no messageId and the ledger down, or the
 	// ledger down and no receivedAt.
 	Untracked prometheus.Counter
+	// Parked is how many calls were parked at the last sweep.
+	Parked prometheus.Gauge
+	// ParkedLastSweep is when a sweep of the parked calls last worked.
+	ParkedLastSweep prometheus.Gauge
 }
 
 // NewSendMetrics registers the processor's metrics with reg.
@@ -149,10 +165,18 @@ func NewSendMetrics(reg prometheus.Registerer) *SendMetrics {
 		Name: "resend_provider_lifecycle_retries_untracked_total",
 		Help: "Retry answers for calls the intake can't age, so it can't give up on them or count their loss.",
 	})
-	reg.MustRegister(m.Outcomes, m.Misses, m.MarkFailed, m.GaveUp, m.Untracked)
+	m.Parked = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "resend_provider_lifecycle_parked",
+		Help: "Calls parked until their person has a usable Contact, at the last sweep.",
+	})
+	m.ParkedLastSweep = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "resend_provider_lifecycle_parked_last_sweep_timestamp_seconds",
+		Help: "When a sweep of the parked calls last worked, or when sweeping started. Zero in dry run.",
+	})
+	reg.MustRegister(m.Outcomes, m.Misses, m.MarkFailed, m.GaveUp, m.Untracked, m.Parked, m.ParkedLastSweep)
 	// Start the misses at zero, so an alert on them has a series to read.
 	for _, reason := range []string{string(OutcomeStaleClaim), string(OutcomeAmbiguous), string(OutcomeRejected),
-		string(OutcomeInvalid), missReleaseFailed, string(OutcomeGaveUp)} {
+		string(OutcomeInvalid), missReleaseFailed, string(OutcomeGaveUp), missParkedExpired} {
 		m.Misses.WithLabelValues(reason)
 	}
 	return m
@@ -166,6 +190,10 @@ type Processor struct {
 	Contacts ContactLookup
 	Metrics  *SendMetrics
 	LogIDs   *LogIDs
+	// Parked holds calls whose person isn't ready, and ReadyUsers finds the
+	// people RunParked should try again. Unused in dry run.
+	Parked     *Parked
+	ReadyUsers ReadyUsers
 	// DryRun logs what would be sent and writes nothing.
 	DryRun bool
 	// DryRunRecipients, if set, lets a dry run log who the recipient limit
@@ -210,18 +238,23 @@ func detached(ctx context.Context) (context.Context, context.CancelFunc) {
 // Process handles one call that Classify mapped.
 func (p *Processor) Process(ctx context.Context, log logr.Logger, call Call) Outcome {
 	plan, err := PlanCall(call)
+	outcome := p.process(ctx, log, call, plan, err)
+	outcome = p.maybeGiveUp(ctx, log, call, plan, outcome)
+	p.count(plan, outcome)
+	return outcome
+}
+
+// count counts an outcome, and the miss if it is one.
+func (p *Processor) count(plan Plan, outcome Outcome) {
 	event := plan.Event
 	if event == "" {
 		event = "unknown"
 	}
-	outcome := p.process(ctx, log, call, plan, err)
-	outcome = p.maybeGiveUp(ctx, log, call, plan, outcome)
 	p.Metrics.Outcomes.WithLabelValues(event, string(outcome)).Inc()
 	switch outcome {
 	case OutcomeStaleClaim, OutcomeAmbiguous, OutcomeRejected, OutcomeInvalid, OutcomeGaveUp:
 		p.Metrics.Misses.WithLabelValues(string(outcome)).Inc()
 	}
-	return outcome
 }
 
 // maybeGiveUp turns a 5xx retry answer into a counted miss once the call has
@@ -321,11 +354,20 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 		return OutcomeDuplicate
 	}
 
+	// The key's hash links the lines about a parked call, whose expiry can't
+	// name the user.
+	key := SendKey(call.UserID, plan.Event, plan.DedupKey)
+	log = log.WithValues("parkedIdHash", p.LogIDs.ID(key))
+
 	contactID, found, err := p.Contacts.Lookup(ctx, call.UserID)
 	if err != nil {
 		if errors.Is(err, ErrRecipientNotAllowed) {
 			log.Info("Skipped a person outside the allowed recipient domains")
 			return OutcomeRecipientNotAllowed
+		}
+		if errors.Is(err, ErrUserNotFound) {
+			log.Info("No such user; asking RudderStack to retry")
+			return OutcomeNoUser
 		}
 		if errors.Is(err, ErrRateLimited) {
 			// The Resend contact read hit the limit: a 429, never given up.
@@ -337,12 +379,9 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 		return OutcomeLookupError
 	}
 	if !found {
-		// Slice 5 parks these. Until then RudderStack retries them.
-		log.Info("No Resend contact for this user yet; asking RudderStack to retry")
-		return OutcomeNoContact
+		return p.park(ctx, log, call, key)
 	}
 
-	key := SendKey(call.UserID, plan.Event, plan.DedupKey)
 	claim, result, err := p.Ledger.Claim(ctx, key)
 	if err != nil {
 		log.Error(err, "Ledger unavailable")
@@ -405,6 +444,32 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 		p.recordMessage(writeCtx, log, call)
 		return OutcomeAmbiguous
 	}
+}
+
+// park stores a call whose person isn't ready, for RunParked to send. It
+// doesn't record the message: the parked key already covers repeats.
+func (p *Processor) park(ctx context.Context, log logr.Logger, call Call, key string) Outcome {
+	sent, _, err := p.Ledger.Peek(ctx, key)
+	if err != nil {
+		log.Error(err, "Ledger unavailable")
+		return OutcomeLedgerUnavailable
+	}
+	if sent {
+		return OutcomeDuplicate
+	}
+	parked, err := p.Parked.Park(ctx, key, call.Event, p.now())
+	switch {
+	case errors.Is(err, ErrParkedFull):
+		log.Info("No room to park a call; asking RudderStack to retry")
+		return OutcomeParkFull
+	case err != nil:
+		log.Error(err, "Ledger unavailable")
+		return OutcomeLedgerUnavailable
+	case !parked:
+		return OutcomeAlreadyParked
+	}
+	log.Info("Parked a call until the person has a Resend contact")
+	return OutcomeParked
 }
 
 // dryRun logs what a call would do. It writes nothing, and a User it can't

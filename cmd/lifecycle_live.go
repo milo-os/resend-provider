@@ -44,6 +44,7 @@ type liveConfig struct {
 	natsTLSCA       string
 	sentBucket      string
 	messagesBucket  string
+	parkedBucket    string
 	resendPerSecond float64
 	resendMaxWait   time.Duration
 	retryAmbiguous  bool
@@ -162,8 +163,18 @@ func setupLive(
 	if err != nil {
 		return fail(fmt.Errorf("opening KV bucket %s: %w", cfg.messagesBucket, err))
 	}
-	if err := checkSentBucket(ctx, sent); err != nil {
+	parked, err := lifecycle.OpenParked(ctx, js, cfg.parkedBucket)
+	if err != nil {
 		return fail(err)
+	}
+	for _, kv := range []jetstream.KeyValue{sent, parked.Bucket()} {
+		if err := checkLastingBucket(ctx, kv); err != nil {
+			return fail(err)
+		}
+	}
+	// Listing needs a permission of its own; find out now if it is missing.
+	if _, err := parked.List(ctx); err != nil {
+		return fail(fmt.Errorf("KV bucket %s: %w", cfg.parkedBucket, err))
 	}
 
 	milo, err := connectMilo(nil)
@@ -209,22 +220,37 @@ func setupLive(
 	}
 
 	ledger := &lifecycle.Ledger{Sent: sent, Messages: messages}
-	processor = newLiveProcessor(cfg, ledger, contactCache, milo.users, sender, metrics, logIDs)
+	processor = newLiveProcessor(cfg, ledger, parked, contactCache, milo.users, sender, metrics, logIDs)
+
+	sweepCtx, stopSweep := context.WithCancel(ctx)
+	swept := make(chan struct{})
+	go func() {
+		defer close(swept)
+		processor.RunParked(sweepCtx, log)
+	}()
+	closeConnections := cleanup
+	cleanup = func() {
+		// A send under way still needs NATS to record it.
+		stopSweep()
+		<-swept
+		closeConnections()
+	}
 	return processor, nc.IsConnected, cleanup, nil
 }
 
 // newLiveProcessor is the sending processor, built from connections already
 // made.
 func newLiveProcessor(
-	cfg liveConfig, ledger *lifecycle.Ledger, contacts, users client.Reader, sender *lifecycle.ResendSender,
-	metrics *lifecycle.SendMetrics, logIDs *lifecycle.LogIDs,
+	cfg liveConfig, ledger *lifecycle.Ledger, parked *lifecycle.Parked, contacts, users client.Reader,
+	sender *lifecycle.ResendSender, metrics *lifecycle.SendMetrics, logIDs *lifecycle.LogIDs,
 ) *lifecycle.Processor {
+	people := &lifecycle.MiloContacts{Reader: contacts, Users: users, Resend: sender, Allowed: cfg.allowed}
 	return &lifecycle.Processor{
-		Ledger: ledger,
-		Sender: sender,
-		Contacts: &lifecycle.MiloContacts{
-			Reader: contacts, Users: users, Resend: sender, Allowed: cfg.allowed,
-		},
+		Ledger:         ledger,
+		Sender:         sender,
+		Contacts:       people,
+		Parked:         parked,
+		ReadyUsers:     people,
 		Metrics:        metrics,
 		LogIDs:         logIDs,
 		RetryAmbiguous: cfg.retryAmbiguous,
@@ -232,27 +258,28 @@ func newLiveProcessor(
 	}
 }
 
-// checkSentBucket refuses a sent bucket that could forget a send: one with a
-// TTL, in memory, or that discards old keys when full. Any of these would let
-// a once-only event be sent again.
-func checkSentBucket(ctx context.Context, sent jetstream.KeyValue) error {
-	status, err := sent.Status(ctx)
+// checkLastingBucket refuses a bucket that could forget a key: one with a
+// TTL, in memory, or that discards old keys when full. A forgotten sent key
+// would let a once-only event be sent again, and a forgotten parked one would
+// lose it uncounted.
+func checkLastingBucket(ctx context.Context, kv jetstream.KeyValue) error {
+	status, err := kv.Status(ctx)
 	if err != nil {
-		return fmt.Errorf("reading KV bucket %s: %w", sent.Bucket(), err)
+		return fmt.Errorf("reading KV bucket %s: %w", kv.Bucket(), err)
 	}
 	if status.TTL() != 0 {
-		return fmt.Errorf("KV bucket %s has a TTL of %s; sent keys must never expire", sent.Bucket(), status.TTL())
+		return fmt.Errorf("KV bucket %s has a TTL of %s; its keys must never expire", kv.Bucket(), status.TTL())
 	}
 	bucket, ok := status.(*jetstream.KeyValueBucketStatus)
 	if !ok {
-		return fmt.Errorf("KV bucket %s: unexpected status type %T", sent.Bucket(), status)
+		return fmt.Errorf("KV bucket %s: unexpected status type %T", kv.Bucket(), status)
 	}
 	config := bucket.StreamInfo().Config
 	if config.Storage != jetstream.FileStorage {
-		return fmt.Errorf("KV bucket %s is not stored on file", sent.Bucket())
+		return fmt.Errorf("KV bucket %s is not stored on file", kv.Bucket())
 	}
 	if config.Discard != jetstream.DiscardNew {
-		return fmt.Errorf("KV bucket %s discards old keys when full", sent.Bucket())
+		return fmt.Errorf("KV bucket %s discards old keys when full", kv.Bucket())
 	}
 	return nil
 }

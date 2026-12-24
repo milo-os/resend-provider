@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -77,8 +79,8 @@ func TrimContact(obj any) (any, error) {
 type MiloContacts struct {
 	// Reader lists Contacts, from a cache indexed by ContactSubjectIndex.
 	Reader client.Reader
-	// Users reads Users live, with get only, so the address compared is the
-	// User's current one.
+	// Users reads Milo live: Users with get only, so the address compared is
+	// the User's current one, and the Contact list ReadyUsers checks.
 	Users client.Reader
 	// Resend reads the address a Resend contact holds, to check it is the
 	// User's current one before anything is sent to it.
@@ -87,9 +89,15 @@ type MiloContacts struct {
 	Allowed *RecipientDomains
 }
 
+// liveCheckTimeout bounds ReadyUsers' live read.
+const liveCheckTimeout = 10 * time.Second
+
 // ErrRecipientNotAllowed means the User's current address is outside
 // MiloContacts.Allowed.
 var ErrRecipientNotAllowed = errors.New("the recipient's domain is not allowed")
+
+// ErrUserNotFound means no User has the call's user ID.
+var ErrUserNotFound = errors.New("the user does not exist")
 
 // ErrResendRead marks a lookup that failed reading the Resend contact rather
 // than Milo.
@@ -102,8 +110,8 @@ type ResendContacts interface {
 	ContactEmail(ctx context.Context, contactID string) (string, error)
 }
 
-// Lookup satisfies ContactLookup. found is false, and the call is retried,
-// when the User is missing or has no email, when no Contact (or more than
+// Lookup satisfies ContactLookup. found is false, and the call is parked,
+// when the User has no email, when no Contact (or more than
 // one) names the User with its address, while the Contact controller hasn't
 // yet handled the Contact's current spec, and when the Resend contact
 // doesn't hold the User's current address. During an email change the
@@ -112,8 +120,9 @@ type ResendContacts interface {
 // the current generation when it confirms an earlier update.
 //
 // It returns ErrRecipientNotAllowed for a User whose address isn't allowed,
-// before looking for a Contact: without one yet, the person would otherwise
-// be retried, given up and counted as a miss.
+// before looking for a Contact: without one yet, the call would otherwise be
+// parked. It returns ErrUserNotFound for a User that doesn't exist, so that
+// made-up user IDs are never parked.
 func (m *MiloContacts) Lookup(ctx context.Context, userID string) (string, bool, error) {
 	email, found, err := m.userEmail(ctx, userID)
 	if err != nil || !found {
@@ -167,26 +176,67 @@ func (m *MiloContacts) Lookup(ctx context.Context, userID string) (string, bool,
 // else.
 func (m *MiloContacts) RecipientAllowed(ctx context.Context, userID string) (allowed, known bool, err error) {
 	email, found, err := m.userEmail(ctx, userID)
+	if errors.Is(err, ErrUserNotFound) {
+		return false, false, nil
+	}
 	if err != nil || !found {
 		return false, false, err
 	}
 	return m.Allowed.Allows(email), true, nil
 }
 
-// userEmail reads the User's current address. found is false when the User is
-// missing or has no email.
+// userEmail reads the User's current address. found is false when it has
+// none. A missing User is ErrUserNotFound.
 func (m *MiloContacts) userEmail(ctx context.Context, userID string) (email string, found bool, err error) {
 	if userID == "" {
-		return "", false, nil
+		return "", false, ErrUserNotFound
 	}
 	user := &iamv1alpha1.User{}
 	if err := m.Users.Get(ctx, client.ObjectKey{Name: userID}, user); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", false, nil
+			return "", false, ErrUserNotFound
 		}
 		return "", false, fmt.Errorf("reading the user: %w", err)
 	}
 	return user.Spec.Email, user.Spec.Email != "", nil
+}
+
+// ReadyUsers satisfies the ReadyUsers interface from the cache: the Users
+// named by a Contact that has a current Resend contact. It is a cheap filter,
+// and leaves the addresses to Lookup.
+//
+// The cache keeps answering from what it last saw when Milo can't be reached
+// or refuses the list, so new approvals would be missed without an error. One
+// Contact's metadata is listed live first, to find that out; the result is
+// discarded.
+func (m *MiloContacts) ReadyUsers(ctx context.Context) ([]string, error) {
+	liveCtx, cancel := context.WithTimeout(ctx, liveCheckTimeout)
+	defer cancel()
+	live := &metav1.PartialObjectMetadataList{}
+	live.SetGroupVersionKind(notificationmiloapiscomv1alpha1.SchemeGroupVersion.WithKind("ContactList"))
+	if err := m.Users.List(liveCtx, live, client.Limit(1)); err != nil {
+		return nil, fmt.Errorf("listing contacts live: %w", err)
+	}
+	contacts := &notificationmiloapiscomv1alpha1.ContactList{}
+	// The items share memory with the cache, so they must not be changed.
+	if err := m.Reader.List(ctx, contacts, client.UnsafeDisableDeepCopy); err != nil {
+		return nil, fmt.Errorf("listing contacts: %w", err)
+	}
+	seen := map[string]bool{}
+	var users []string
+	for i := range contacts.Items {
+		contact := &contacts.Items[i]
+		if !contact.DeletionTimestamp.IsZero() || contact.Status.ProviderID == "" || !resendContactCurrent(contact) {
+			continue
+		}
+		for _, user := range ContactSubjectIndexer(contact) {
+			if !seen[user] {
+				seen[user] = true
+				users = append(users, user)
+			}
+		}
+	}
+	return users, nil
 }
 
 // resendContactCurrent reports whether the Contact controller has handled

@@ -30,3 +30,22 @@ spec:
   maxBytes: 67108864
   storage: file
   replicas: 3
+---
+# One key per (person, event, dedup key) waiting for a usable Contact, removed
+# once sent or after 14 days. No TTL: NATS would drop entries without the
+# intake counting them as missed. The intake parks at most about 10,000 calls,
+# and maxBytes is the hard limit; past either it answers 503, RudderStack
+# retries, and a call that never fits is given up and counted.
+apiVersion: jetstream.nats.io/v1beta2
+kind: KeyValue
+metadata:
+  name: lifecycle-parked
+spec:
+  bucket: lifecycle-parked
+  # Deleting the resource must not lose the waiting events.
+  preventDelete: true
+  history: 1
+  maxBytes: 16777216
+  maxValueSize: 1024
+  storage: file
+  replicas: 3

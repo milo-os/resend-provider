@@ -55,28 +55,39 @@ func liveEnv() func(string) string {
 // The intake never creates its buckets, and refuses a sent bucket that could
 // forget a send. Both checks run before it reaches Milo or Resend.
 func TestSetupLiveRefusesMissingOrUnsafeBuckets(t *testing.T) {
+	goodSent := jetstream.KeyValueConfig{Bucket: "lifecycle-sent"}
+	goodParked := jetstream.KeyValueConfig{Bucket: "lifecycle-parked"}
 	for name, tc := range map[string]struct {
-		sent jetstream.KeyValueConfig
-		want string
+		sent   jetstream.KeyValueConfig
+		parked jetstream.KeyValueConfig
+		want   string
 	}{
-		"missing":  {jetstream.KeyValueConfig{}, "opening KV bucket lifecycle-sent"},
-		"with TTL": {jetstream.KeyValueConfig{Bucket: "lifecycle-sent", TTL: time.Hour}, "TTL"},
+		"missing": {jetstream.KeyValueConfig{}, goodParked, "opening KV bucket lifecycle-sent"},
+		"with TTL": {
+			jetstream.KeyValueConfig{Bucket: "lifecycle-sent", TTL: time.Hour}, goodParked, "lifecycle-sent has a TTL",
+		},
 		"in memory": {
-			jetstream.KeyValueConfig{Bucket: "lifecycle-sent", Storage: jetstream.MemoryStorage}, "not stored on file",
+			jetstream.KeyValueConfig{Bucket: "lifecycle-sent", Storage: jetstream.MemoryStorage}, goodParked,
+			"lifecycle-sent is not stored on file",
+		},
+		"parked missing": {goodSent, jetstream.KeyValueConfig{}, "opening KV bucket lifecycle-parked"},
+		"parked with TTL": {
+			goodSent, jetstream.KeyValueConfig{Bucket: "lifecycle-parked", TTL: time.Hour}, "lifecycle-parked has a TTL",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			url, js := startTestNATS(t)
 			ctx := context.Background()
-			if tc.sent.Bucket != "" {
-				if _, err := js.CreateKeyValue(ctx, tc.sent); err != nil {
+			for _, bucket := range []jetstream.KeyValueConfig{tc.sent, tc.parked, {Bucket: "lifecycle-messages"}} {
+				if bucket.Bucket == "" {
+					continue
+				}
+				if _, err := js.CreateKeyValue(ctx, bucket); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "lifecycle-messages"}); err != nil {
-				t.Fatal(err)
-			}
 			cfg := liveConfig{natsURL: url, sentBucket: "lifecycle-sent", messagesBucket: "lifecycle-messages",
+				parkedBucket:    "lifecycle-parked",
 				resendPerSecond: 2, resendMaxWait: time.Second, giveUpAfter: 2 * time.Hour}
 			_, _, _, err := setupLive(ctx, cfg, liveEnv(), newLogger(), nil, nil, nil, func(error) {})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -97,8 +108,8 @@ func TestNewLiveProcessorAppliesTheRecipientLimit(t *testing.T) {
 	}{
 		"outside the limit": {"example.com", lifecycle.OutcomeRecipientNotAllowed},
 		// No Contact exists, so getting past the limit ends here.
-		"inside the limit": {"example.test", lifecycle.OutcomeNoContact},
-		"no limit":         {"", lifecycle.OutcomeNoContact},
+		"inside the limit": {"example.test", lifecycle.OutcomeParked},
+		"no limit":         {"", lifecycle.OutcomeParked},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := liveConfig{giveUpAfter: time.Hour}
@@ -145,8 +156,13 @@ func TestNewLiveProcessorAppliesTheRecipientLimit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			bucket("lifecycle-parked")
+			parked, err := lifecycle.OpenParked(t.Context(), js, "lifecycle-parked")
+			if err != nil {
+				t.Fatal(err)
+			}
 			processor := newLiveProcessor(cfg,
-				&lifecycle.Ledger{Sent: bucket("lifecycle-sent"), Messages: bucket("lifecycle-messages")},
+				&lifecycle.Ledger{Sent: bucket("lifecycle-sent"), Messages: bucket("lifecycle-messages")}, parked,
 				milo, milo, lifecycle.NewResendSender("re_test_not_a_real_key", base, 2, time.Second),
 				lifecycle.NewSendMetrics(prometheus.NewRegistry()), logIDs)
 
@@ -154,6 +170,9 @@ func TestNewLiveProcessorAppliesTheRecipientLimit(t *testing.T) {
 				lifecycle.Call{Type: "track", Event: "Signed Up", UserID: "user-1", MessageID: "m-1"})
 			if got != tc.want || requests.Load() != 0 {
 				t.Fatalf("got %s with %d Resend requests, want %s with none", got, requests.Load(), tc.want)
+			}
+			if users, err := processor.ReadyUsers.ReadyUsers(t.Context()); err != nil || len(users) != 0 {
+				t.Fatalf("ReadyUsers = %v, %v; want no one", users, err)
 			}
 		})
 	}

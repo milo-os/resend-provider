@@ -151,6 +151,26 @@ func (l *Ledger) MarkGaveUp(ctx context.Context, sendKey string) (bool, error) {
 	}
 }
 
+// Peek reads a send key without claiming it. inFlight means a claim that isn't
+// stale yet, so the send may still happen.
+func (l *Ledger) Peek(ctx context.Context, key string) (sent, inFlight bool, err error) {
+	entry, err := l.Sent.Get(ctx, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("reading a claim: %w", err)
+	}
+	var existing ledgerEntry
+	if err := json.Unmarshal(entry.Value(), &existing); err != nil {
+		return false, false, fmt.Errorf("decoding a claim: %w", err)
+	}
+	if existing.State == stateSent {
+		return true, false, nil
+	}
+	return false, l.now().Sub(existing.At) < StaleClaimAfter, nil
+}
+
 // Claim takes the send key as pending. Only one caller can hold it, because
 // the create is an atomic insert-if-absent.
 func (l *Ledger) Claim(ctx context.Context, key string) (Claim, ClaimResult, error) {

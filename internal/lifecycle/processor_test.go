@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,9 +26,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
-// startNATS runs an embedded NATS server with JetStream and the two ledger
-// buckets, as NACK would create them.
-func startNATS(t *testing.T) (*natsserver.Server, *Ledger) {
+// startNATS runs an embedded NATS server with JetStream and the
+// intake's buckets, as NACK would create them.
+func startNATS(t *testing.T) (*natsserver.Server, jetstream.JetStream, *Ledger) {
 	t.Helper()
 	srv, err := natsserver.NewServer(&natsserver.Options{
 		Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
@@ -58,7 +60,12 @@ func startNATS(t *testing.T) (*natsserver.Server, *Ledger) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return srv, &Ledger{Sent: sent, Messages: messages}
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket: "lifecycle-parked", History: 1, MaxBytes: 16 << 20, MaxValueSize: 1024,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return srv, js, &Ledger{Sent: sent, Messages: messages}
 }
 
 // statusInvalidIdempotent makes fakeResend answer 409 invalid_idempotent_request.
@@ -152,7 +159,23 @@ func (c contacts) Lookup(_ context.Context, userID string) (string, bool, error)
 	return id, ok, nil
 }
 
+// ReadyUsers makes everyone in the map ready.
+func (c contacts) ReadyUsers(context.Context) ([]string, error) {
+	return slices.Collect(maps.Keys(c)), nil
+}
+
+// existing is a contacts in which anyone else doesn't exist.
+type existing map[string]string
+
+func (e existing) Lookup(_ context.Context, userID string) (string, bool, error) {
+	if id, ok := e[userID]; ok {
+		return id, true, nil
+	}
+	return "", false, ErrUserNotFound
+}
+
 type harness struct {
+	js        jetstream.JetStream
 	processor *Processor
 	resend    *fakeResend
 	nats      *natsserver.Server
@@ -164,10 +187,14 @@ type harness struct {
 
 func newHarness(t *testing.T, statuses ...int) *harness {
 	t.Helper()
-	srv, ledger := startNATS(t)
+	srv, js, ledger := startNATS(t)
+	parked, err := OpenParked(context.Background(), js, "lifecycle-parked")
+	if err != nil {
+		t.Fatal(err)
+	}
 	resend, base := newFakeResend(t, statuses...)
 	ids, _ := NewLogIDs(logKey)
-	h := &harness{resend: resend, nats: srv, metrics: NewSendMetrics(prometheus.NewRegistry()),
+	h := &harness{js: js, resend: resend, nats: srv, metrics: NewSendMetrics(prometheus.NewRegistry()),
 		logs: &strings.Builder{}, now: time.Unix(1_800_000_000, 0)}
 	ledger.Now = func() time.Time { return h.now }
 	var mu sync.Mutex
@@ -182,6 +209,9 @@ func newHarness(t *testing.T, statuses ...int) *harness {
 		Contacts: contacts{userID: "contact-1"},
 		Metrics:  h.metrics,
 		LogIDs:   ids,
+		Parked:   parked,
+		// Tests that park set who is ready.
+		ReadyUsers: contacts{},
 	}
 	return h
 }
@@ -467,20 +497,6 @@ func (s stoppingSender) Send(ctx context.Context, in SendInput) error {
 	return err
 }
 
-func TestProcess_NoContactIsRetriedAndNotClaimed(t *testing.T) {
-	h := newHarness(t)
-	h.processor.Contacts = contacts{}
-	got := h.process(t, signedUpCall("m-1"))
-	if got != OutcomeNoContact || got.HTTPStatus() != http.StatusServiceUnavailable {
-		t.Fatalf("got %s", got)
-	}
-	// Once approved, the retry sends.
-	h.processor.Contacts = contacts{userID: "contact-1"}
-	if got := h.process(t, signedUpCall("m-1")); got != OutcomeSent {
-		t.Fatalf("after approval: got %s", got)
-	}
-}
-
 // The intake takes only its own share of Resend's limit. Past it, the call
 // is retried rather than queued behind transactional email.
 func TestProcess_OwnShareOfRateLimit(t *testing.T) {
@@ -531,7 +547,7 @@ func TestWorstStatus(t *testing.T) {
 		{[]Outcome{OutcomeSent, OutcomeDuplicate, OutcomeStaleClaim}, http.StatusOK},
 		{[]Outcome{OutcomeSent, OutcomeRejected}, http.StatusUnprocessableEntity},
 		{[]Outcome{OutcomeRejected, OutcomeRateLimited}, http.StatusTooManyRequests},
-		{[]Outcome{OutcomeRateLimited, OutcomeNoContact}, http.StatusServiceUnavailable},
+		{[]Outcome{OutcomeRateLimited, OutcomeNoUser}, http.StatusServiceUnavailable},
 	} {
 		if got := WorstStatus(tc.outcomes); got != tc.want {
 			t.Errorf("WorstStatus(%v) = %d, want %d", tc.outcomes, got, tc.want)

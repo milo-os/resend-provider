@@ -110,6 +110,8 @@ func createLifecycleIntakeCommand() *cobra.Command {
 	f.StringVar(&cfg.live.sentBucket, "nats-sent-bucket", "lifecycle-sent", "KV bucket recording sent events.")
 	f.StringVar(&cfg.live.messagesBucket, "nats-messages-bucket", "lifecycle-messages",
 		"KV bucket recording RudderStack message IDs.")
+	f.StringVar(&cfg.live.parkedBucket, "nats-parked-bucket", "lifecycle-parked",
+		"KV bucket holding calls for people without a usable Contact yet.")
 	f.Float64Var(&cfg.live.resendPerSecond, "resend-requests-per-second", 2,
 		"The intake's share of Resend's 10 requests per second team limit, which transactional email shares.")
 	f.DurationVar(&cfg.live.resendMaxWait, "resend-max-wait", 5*time.Second,
