@@ -57,6 +57,9 @@ var tracks = map[string]trackMapping{
 	"Proxy Added":       {event: EventResourceCreated, kind: "proxy"},
 	"Workload Deployed": {event: EventResourceCreated, kind: "workload"},
 	"Tunnel Added":      {event: EventResourceCreated, kind: "tunnel"},
+	"DNS Zone Added":    {event: EventResourceCreated, kind: "dns_zone"},
+
+	"Network Load Balancer Added": {event: EventResourceCreated, kind: "network_load_balancer"},
 }
 
 // callTrack is the type of RudderStack's track calls.
