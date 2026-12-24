@@ -33,8 +33,8 @@ the first 12 hex characters of an HMAC-SHA256 keyed with
 and the `Authorization` header and the body are never logged. The logger also
 redacts any email address. Rotating the log key only breaks correlation of
 log lines across the change. `parkedIdHash` is the same kind of hash of the
-event's ledger key: it links a parked call's expiry, which can't name the
-user, to the line that parked it.
+event's ledger key: it links the line that ends a parked call to the line that
+parked it.
 
 ## Metrics
 
@@ -43,7 +43,7 @@ user, to the line that parked it.
 | `resend_provider_lifecycle_requests_total` | `code` |
 | `resend_provider_lifecycle_calls_total` | `type`, `result` (`mapped`, `ignored`, `anonymous`) |
 | `resend_provider_lifecycle_events_total` | `event`, `dry_run` |
-| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` (`recipient_not_allowed` for a person outside the recipient limit, `parked_lookup_error` for a [parked](#parking) person who can't be looked up) |
+| `resend_provider_lifecycle_send_outcomes_total` | `event`, `outcome` (`recipient_not_allowed` for a person outside the recipient limit, `parked_lookup_error` for a [parked](#parking) person who can't be looked up; `parked_expired`, `parked_not_approved` and `parked_user_deleted` for a parked call that ends unsent) |
 | `resend_provider_lifecycle_misses_total` | `reason` (`stale_claim`, `ambiguous`, `rejected`, `invalid`, `release_failed`, `gave_up`, `parked_expired`) |
 | `resend_provider_lifecycle_gave_up_total` | `outcome` that kept failing |
 | `resend_provider_lifecycle_retries_untracked_total` | |
@@ -154,7 +154,8 @@ seconds for them. A body starts no new call after 10 seconds and defers the
 rest with 429. The intake keeps reconnecting to NATS through an outage,
 answering 503 and reporting not ready meanwhile, and exits if the NATS
 connection or the Contact cache stops for good. At startup it refuses a
-`lifecycle-sent` or `lifecycle-parked` bucket with a TTL, in memory, or that
+`lifecycle-sent` bucket with a TTL, a `lifecycle-parked` one with a TTL under 28
+days or that it can't list or purge, and either if it is in memory or
 discards old keys.
 
 Each send carries the ledger key as Resend's `Idempotency-Key`. Resend's
@@ -174,14 +175,31 @@ the `lifecycle-parked` bucket and answered 200. Every minute the intake looks
 for parked people who now have one, and sends through the same checks as a
 live call, including the recipient limit and the sent ledger.
 
-- **What is stored:** a hash of the person, event and dedup key, the
-  RudderStack track name, and when the call was first parked. No user ID,
+- **What is stored:** under a hash of the person, event and dedup key, the user
+  ID, the RudderStack track name, and when the call was first parked. No
   message ID or address. Repeated calls for an event share one entry.
-- **14 days:** a call still parked then is dropped and counted as
-  `misses{reason="parked_expired"}`, which fires the misses alert. Nothing
-  expires in the first 5 minutes after a start, so Prometheus sees the count
-  rise. Milo never gives a rejected or never-approved User a Contact, so their
-  sign-ups end here too: a `parked_expired` miss isn't always a fault.
+- **14 days:** a call still parked then is dropped. Nothing expires in the first
+  5 minutes after a start, so Prometheus sees the count rise. The bucket's 30 day
+  TTL is only a backstop for an intake that no longer sweeps; see
+  [Turning it off](#turning-it-off). What NATS drops that way isn't counted.
+- **Unsent endings:** only a loss counts as a miss and fires the misses alert.
+  Each is a `send_outcomes_total` outcome:
+
+  | Outcome | When | Miss |
+  |---|---|---|
+  | `parked_user_deleted` | The User was deleted. Dropped once a sweep sees it | No |
+  | `parked_not_approved` | 14 days passed, and Milo shows the person was never approved: Pending or Rejected | No |
+  | `parked_expired` | 14 days passed, and the person was approved or suspended, or Milo couldn't tell | Yes |
+
+- **Rejected people** wait the 14 days, since Milo lets a rejected person be
+  approved later.
+- **Deleted Users** are looked for among up to 100 parked calls a sweep, chosen
+  at random, so with more parked it can take longer than a minute.
+- **How that is read:** live from Milo, never from a cache, and a failed read
+  never counts as deleted or not approved. The state comes from the User's
+  PlatformAccess, because the User's own status can lag. Someone approved and
+  later rejected counts as a loss if Milo's approval email was due to them. It
+  isn't when their address was never verified.
 - **Unclear sends:** a parked send that may or may not have happened counts as
   sent and as a miss, even with `--retry-ambiguous-sends` on, since Resend
   keeps an `Idempotency-Key` for only 24 hours.
@@ -366,8 +384,8 @@ It can't tell that step 15 was missed.
 
 9. **NATS buckets:** apply `lifecycle-intake/nats` from the bundle with NACK
    in the NATS namespace, as `rudderstack-provider-nats-config` does. It
-   creates `lifecycle-sent` and `lifecycle-parked` (no TTL, file storage,
-   `preventDelete`) and `lifecycle-messages` (7 days). Check that the
+   creates `lifecycle-sent` (no TTL) and `lifecycle-parked` (30 days), both with
+   file storage and `preventDelete`, and `lifecycle-messages` (7 days). Check that the
    NATS cluster offers 3 replicas, and alert when any bucket's stream
    (`KV_lifecycle-sent`, `KV_lifecycle-messages`, `KV_lifecycle-parked`)
    passes 80% of its `maxBytes`, on the JetStream bytes metric the cluster's
@@ -413,17 +431,19 @@ It can't tell that step 15 was missed.
     scoped, `KV_lifecycle-parked` also needs stream purge
     (`$JS.API.STREAM.PURGE.KV_lifecycle-parked`), to remove entries, and
     consumer create (`$JS.API.CONSUMER.CREATE.KV_lifecycle-parked.>`), to list
-    them. Without consumer create the intake refuses to start; without purge
-    it starts, but logs `Failed to remove a parked call`, never frees room,
-    and counts an expired call again every sweep.
+    them. The intake refuses to start without either. It tests purge on a key
+    no entry has, so nothing is removed. NATS doesn't answer a denied request,
+    so a missing permission shows as a timeout.
 
 11. **Milo role:** apply `lifecycle-intake/milo-rbac` to Milo and bind the
     ClusterRole `email-provider-resend-lifecycle-intake` (get, list and watch
-    on `contacts`, and get on `users`, nothing more) to the Milo certificate's
-    identity with a ClusterRoleBinding, since the cache watches every
-    namespace. Users are read one at a time, never listed or watched, to
-    match a Contact to the User's current address. The intake holds no
-    address: the cache keeps a hash, and nothing logs or counts one.
+    on `contacts`, and get on `users` and `platformaccesses`, nothing more) to
+    the Milo certificate's identity with a ClusterRoleBinding, since the cache
+    watches every namespace. Users are read one at a time, never listed or
+    watched, to match a Contact to the User's current address. Without
+    `platformaccesses`, every call parked for 14 days counts as lost unless
+    its User was deleted. The intake holds no address: the cache keeps a hash,
+    and nothing logs or counts one.
 
 12. **Resend key:** add `RESEND_API_KEY` to the `lifecycle-intake` Secret.
 
@@ -445,6 +465,31 @@ It can't tell that step 15 was missed.
     silently and sends for everyone, so don't go on without that line.
 
 Then set `DRY_RUN` to `"false"`.
+
+## Turning it off
+
+Back in dry run, or removed, the intake no longer sends or expires
+[parked](#parking) calls. They stay in `lifecycle-parked`, with user IDs, until
+the bucket's TTL drops them 30 days after they were parked, uncounted.
+
+1. Set `DRY_RUN` to `"true"`, or remove the intake, and wait until no live pod
+   is left.
+2. Unless it will be live again within a few days, purge the parked calls, with
+   a NATS identity allowed to:
+
+   ```sh
+   nats stream purge KV_lifecycle-parked --force
+   ```
+
+   Those events are never sent and not counted as missed. Calls left in place
+   are sent, or expire, once the intake is live again.
+3. Keep `lifecycle-sent`. Without it, once-only events could be sent again.
+
+Backups of the bucket hold the user IDs until the backups expire.
+
+To roll back to an image that parks calls but predates the TTL, roll back the
+whole bundle, not only the image: while live, that image refuses to start on a
+`lifecycle-parked` bucket with any TTL. It starts once NACK has removed the TTL.
 
 ## Rotating the token
 

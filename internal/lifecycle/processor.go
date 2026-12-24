@@ -59,6 +59,18 @@ const (
 	// OutcomeParkedLookupError is a parked call whose person couldn't be
 	// looked up in a sweep. It is counted every sweep until they can be.
 	OutcomeParkedLookupError Outcome = "parked_lookup_error"
+
+	// The next three end a parked call that is never sent. Only
+	// OutcomeParkedExpired is a miss.
+
+	// OutcomeParkedExpired is a call parked for ParkedFor whose person was
+	// approved, or whose state couldn't be read.
+	OutcomeParkedExpired Outcome = "parked_expired"
+	// OutcomeParkedNotApproved is a call parked for ParkedFor whose person
+	// Milo shows was never approved.
+	OutcomeParkedNotApproved Outcome = "parked_not_approved"
+	// OutcomeParkedUserDeleted is a parked call whose User was deleted.
+	OutcomeParkedUserDeleted Outcome = "parked_user_deleted"
 )
 
 // HTTPStatus is the answer an outcome asks for. RudderStack retries 5xx and
@@ -176,7 +188,7 @@ func NewSendMetrics(reg prometheus.Registerer) *SendMetrics {
 	reg.MustRegister(m.Outcomes, m.Misses, m.MarkFailed, m.GaveUp, m.Untracked, m.Parked, m.ParkedLastSweep)
 	// Start the misses at zero, so an alert on them has a series to read.
 	for _, reason := range []string{string(OutcomeStaleClaim), string(OutcomeAmbiguous), string(OutcomeRejected),
-		string(OutcomeInvalid), missReleaseFailed, string(OutcomeGaveUp), missParkedExpired} {
+		string(OutcomeInvalid), missReleaseFailed, string(OutcomeGaveUp), string(OutcomeParkedExpired)} {
 		m.Misses.WithLabelValues(reason)
 	}
 	return m
@@ -194,6 +206,8 @@ type Processor struct {
 	// people RunParked should try again. Unused in dry run.
 	Parked     *Parked
 	ReadyUsers ReadyUsers
+	// People tells an expected end to a parked call from a loss.
+	People People
 	// DryRun logs what would be sent and writes nothing.
 	DryRun bool
 	// DryRunRecipients, if set, lets a dry run log who the recipient limit
@@ -252,7 +266,8 @@ func (p *Processor) count(plan Plan, outcome Outcome) {
 	}
 	p.Metrics.Outcomes.WithLabelValues(event, string(outcome)).Inc()
 	switch outcome {
-	case OutcomeStaleClaim, OutcomeAmbiguous, OutcomeRejected, OutcomeInvalid, OutcomeGaveUp:
+	case OutcomeStaleClaim, OutcomeAmbiguous, OutcomeRejected, OutcomeInvalid, OutcomeGaveUp,
+		OutcomeParkedExpired:
 		p.Metrics.Misses.WithLabelValues(string(outcome)).Inc()
 	}
 }
@@ -354,8 +369,7 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 		return OutcomeDuplicate
 	}
 
-	// The key's hash links the lines about a parked call, whose expiry can't
-	// name the user.
+	// The key's hash links the lines about a parked call.
 	key := SendKey(call.UserID, plan.Event, plan.DedupKey)
 	log = log.WithValues("parkedIdHash", p.LogIDs.ID(key))
 
@@ -457,7 +471,7 @@ func (p *Processor) park(ctx context.Context, log logr.Logger, call Call, key st
 	if sent {
 		return OutcomeDuplicate
 	}
-	parked, err := p.Parked.Park(ctx, key, call.Event, p.now())
+	parked, err := p.Parked.Park(ctx, key, call.UserID, call.Event, p.now())
 	switch {
 	case errors.Is(err, ErrParkedFull):
 		log.Info("No room to park a call; asking RudderStack to retry")
@@ -482,9 +496,7 @@ func (p *Processor) dryRun(ctx context.Context, log logr.Logger, call Call) Outc
 		if err != nil || !known {
 			reason := "the user is missing or has no email"
 			if err != nil {
-				if reason = lookupErrorReason(err); reason == "" {
-					reason = "request failed"
-				}
+				reason = lookupErrorReason(err)
 			}
 			log.Info("Can't tell whether the event would be sent or skipped", "dryRun", true, "reason", reason)
 			return OutcomeDryRun
@@ -531,10 +543,10 @@ func lookupErrorReason(err error) string {
 	if errors.As(err, &status) {
 		return status.Error()
 	}
-	if errors.Is(err, ErrResendRead) {
-		return "request failed"
+	if reason := apierrors.ReasonForError(err); reason != "" && !errors.Is(err, ErrResendRead) {
+		return string(reason)
 	}
-	return string(apierrors.ReasonForError(err))
+	return "request failed"
 }
 
 func (p *Processor) recordMessage(ctx context.Context, log logr.Logger, call Call) {

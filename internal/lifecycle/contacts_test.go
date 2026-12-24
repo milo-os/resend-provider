@@ -12,9 +12,11 @@ import (
 
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -194,6 +196,100 @@ func TestLookup_TwoMatchesSendNothing(t *testing.T) {
 		milocontact("b", "two", personAddress, "r2"),
 	)
 	expectLookup(t, lookup, "", false)
+}
+
+// inState is testUser with the given status, and their PlatformAccess, which
+// is absent if access is empty.
+func inState(status, access iamv1alpha1.PlatformAccessState) []client.Object {
+	user := miloUser(personAddress)
+	user.Status.PlatformAccess = status
+	if access == "" {
+		return []client.Object{user}
+	}
+	return []client.Object{user, &iamv1alpha1.PlatformAccess{
+		ObjectMeta: metav1.ObjectMeta{Name: testUser},
+		Spec:       iamv1alpha1.PlatformAccessSpec{UserRef: iamv1alpha1.UserReference{Name: testUser}, State: access},
+	}}
+}
+
+// deletingUser is testUser held by a finalizer after being deleted.
+func deletingUser() *iamv1alpha1.User {
+	user := miloUser(personAddress)
+	now := metav1.Now()
+	user.DeletionTimestamp, user.Finalizers = &now, []string{"example.test/hold"}
+	return user
+}
+
+// pathNotFound is client-go's error for a 404 that isn't Milo's answer about
+// the object.
+var pathNotFound = apierrors.NewGenericServerResponse(http.StatusNotFound, "get",
+	schema.GroupResource{Group: "iam.miloapis.com", Resource: "users"}, testUser, "404 page not found", 0, true)
+
+// failingGet fails the reads of one kind.
+type failingGet struct {
+	client.Reader
+	kind string
+	err  error
+}
+
+func (f failingGet) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	_, isUser := obj.(*iamv1alpha1.User)
+	if isUser == (f.kind == "User") {
+		return f.err
+	}
+	return f.Reader.Get(ctx, key, obj, opts...)
+}
+
+// Nothing but Milo's own word counts as deleted or never approved.
+func TestPeople(t *testing.T) {
+	approvedBefore := inState("Rejected", "Rejected")
+	meta.SetStatusCondition(&approvedBefore[0].(*iamv1alpha1.User).Status.Conditions, metav1.Condition{
+		Type:   string(iamv1alpha1.UserWaitlistApprovedEmailSentCondition),
+		Status: metav1.ConditionTrue, Reason: iamv1alpha1.UserWaitlistEmailSentReason,
+	})
+	otherUser := inState("Pending", "Pending")
+	otherUser[1].(*iamv1alpha1.PlatformAccess).Spec.UserRef.Name = "other"
+	for name, tc := range map[string]struct {
+		objs          []client.Object
+		neverApproved bool
+		wantErr       bool
+	}{
+		"pending":                     {objs: inState("Pending", "Pending"), neverApproved: true},
+		"rejected":                    {objs: inState("Rejected", "Rejected"), neverApproved: true},
+		"rejected, status behind":     {objs: inState("Pending", "Rejected"), neverApproved: true},
+		"no access, status pending":   {objs: inState("Pending", ""), neverApproved: true},
+		"no access, no status":        {objs: inState("", "")},
+		"no access, status approved":  {objs: inState("Approved", "")},
+		"approved":                    {objs: inState("Approved", "Approved")},
+		"approved, status behind":     {objs: inState("Pending", "Approved")},
+		"suspended":                   {objs: inState("Suspended", "Suspended")},
+		"approved, rejected just now": {objs: inState("Approved", "Rejected")},
+		"approved, rejected later":    {objs: approvedBefore},
+		"another user's access":       {objs: otherUser, wantErr: true},
+		"missing user":                {wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := newLookup(t, tc.objs...).NeverApproved(context.Background(), testUser)
+			if got != tc.neverApproved || (err != nil) != tc.wantErr {
+				t.Fatalf("NeverApproved = %v, %v; want %v, error %v", got, err, tc.neverApproved, tc.wantErr)
+			}
+		})
+	}
+	for _, failure := range []error{pathNotFound, errors.New("refused"),
+		apierrors.NewForbidden(schema.GroupResource{Resource: "users"}, testUser, errors.New("no"))} {
+		lookup := newLookup(t, inState("Pending", "Pending")...)
+		milo := lookup.Users
+		for _, kind := range []string{"User", "PlatformAccess"} {
+			lookup.Users = failingGet{milo, kind, failure}
+			if got, err := lookup.NeverApproved(context.Background(), testUser); got || err == nil {
+				t.Fatalf("%s failing with %v: NeverApproved = %v, %v", kind, failure, got, err)
+			}
+		}
+		lookup.Users = failingGet{milo, "User", failure}
+		if got, err := lookup.UserDeleted(context.Background(), testUser); got || err == nil {
+			t.Fatalf("failing with %v: UserDeleted = %v, %v", failure, got, err)
+		}
+	}
 }
 
 // Only Users named by a live Contact with a current Resend contact are ready,

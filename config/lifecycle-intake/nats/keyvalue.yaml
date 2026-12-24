@@ -32,10 +32,12 @@ spec:
   replicas: 3
 ---
 # One key per (person, event, dedup key) waiting for a usable Contact, removed
-# once sent or after 14 days. No TTL: NATS would drop entries without the
-# intake counting them as missed. The intake parks at most about 10,000 calls,
-# and maxBytes is the hard limit; past either it answers 503, RudderStack
-# retries, and a call that never fits is given up and counted.
+# once sent or after 14 days. The TTL is only a backstop for when the intake
+# stops sweeping, such as back in dry run, since entries hold user IDs. NATS
+# drops them uncounted, so it is well past the 14 days, and the intake refuses
+# one under 28. The intake parks at most about 10,000 calls, and maxBytes is the
+# hard limit; past either it answers 503, RudderStack retries, and a call that
+# never fits is given up and counted.
 apiVersion: jetstream.nats.io/v1beta2
 kind: KeyValue
 metadata:
@@ -44,6 +46,7 @@ spec:
   bucket: lifecycle-parked
   # Deleting the resource must not lose the waiting events.
   preventDelete: true
+  ttl: 720h
   history: 1
   maxBytes: 16777216
   maxValueSize: 1024

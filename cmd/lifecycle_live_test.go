@@ -23,10 +23,11 @@ import (
 	notificationmiloapiscomv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 )
 
-func startTestNATS(t *testing.T) (string, jetstream.JetStream) {
+func startTestNATS(t *testing.T, users ...*natsserver.User) (string, jetstream.JetStream) {
 	t.Helper()
 	srv, err := natsserver.NewServer(&natsserver.Options{
 		Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
+		Users: users,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -36,7 +37,11 @@ func startTestNATS(t *testing.T) (string, jetstream.JetStream) {
 		t.Fatal("NATS did not start")
 	}
 	t.Cleanup(srv.Shutdown)
-	nc, err := nats.Connect(srv.ClientURL())
+	var opts []nats.Option
+	if len(users) > 0 {
+		opts = append(opts, nats.UserInfo(users[0].Username, users[0].Password))
+	}
+	nc, err := nats.Connect(srv.ClientURL(), opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +77,11 @@ func TestSetupLiveRefusesMissingOrUnsafeBuckets(t *testing.T) {
 		},
 		"parked missing": {goodSent, jetstream.KeyValueConfig{}, "opening KV bucket lifecycle-parked"},
 		"parked with TTL": {
-			goodSent, jetstream.KeyValueConfig{Bucket: "lifecycle-parked", TTL: time.Hour}, "lifecycle-parked has a TTL",
+			goodSent, jetstream.KeyValueConfig{Bucket: "lifecycle-parked", TTL: lifecycle.MinParkedTTL - time.Second},
+			"lifecycle-parked has a TTL",
+		},
+		"sent with a long TTL": {
+			jetstream.KeyValueConfig{Bucket: "lifecycle-sent", TTL: 720 * time.Hour}, goodParked, "lifecycle-sent has a TTL",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -86,10 +95,7 @@ func TestSetupLiveRefusesMissingOrUnsafeBuckets(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			cfg := liveConfig{natsURL: url, sentBucket: "lifecycle-sent", messagesBucket: "lifecycle-messages",
-				parkedBucket:    "lifecycle-parked",
-				resendPerSecond: 2, resendMaxWait: time.Second, giveUpAfter: 2 * time.Hour}
-			_, _, _, err := setupLive(ctx, cfg, liveEnv(), newLogger(), nil, nil, nil, func(error) {})
+			_, _, _, err := setupLive(ctx, testLiveConfig(url), liveEnv(), newLogger(), nil, nil, nil, func(error) {})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want an error containing %q", err, tc.want)
 			}
@@ -97,6 +103,75 @@ func TestSetupLiveRefusesMissingOrUnsafeBuckets(t *testing.T) {
 				t.Fatal("the intake created the sent bucket")
 			}
 		})
+	}
+}
+
+func testLiveConfig(natsURL string) liveConfig {
+	return liveConfig{natsURL: natsURL, sentBucket: "lifecycle-sent", messagesBucket: "lifecycle-messages",
+		parkedBucket: "lifecycle-parked", resendPerSecond: 2, resendMaxWait: time.Second, giveUpAfter: 2 * time.Hour}
+}
+
+// The intake starts only if it may purge the parked bucket, and checking that
+// leaves the entries alone. Getting past the check ends at the Milo kubeconfig.
+func TestSetupLiveNeedsToPurgeParkedCalls(t *testing.T) {
+	writeKubeconfig(t, "clusters: [")
+	const pass = "0123456789"
+	denied := &natsserver.Permissions{Publish: &natsserver.SubjectPermission{
+		Allow: []string{">"}, Deny: []string{"$JS.API.STREAM.PURGE.KV_lifecycle-parked"},
+	}}
+	for name, tc := range map[string]struct {
+		permissions *natsserver.Permissions
+		ttl         time.Duration
+		want        string
+	}{
+		"allowed":           {want: "loading the Milo kubeconfig"},
+		"allowed, with TTL": {ttl: 720 * time.Hour, want: "loading the Milo kubeconfig"},
+		"denied":            {permissions: denied, want: "checking that parked calls can be removed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			natsURL, js := startTestNATS(t, &natsserver.User{Username: "admin", Password: pass},
+				&natsserver.User{Username: "intake", Password: pass, Permissions: tc.permissions})
+			ctx := t.Context()
+			for _, bucket := range []jetstream.KeyValueConfig{
+				{Bucket: "lifecycle-sent"}, {Bucket: "lifecycle-messages"}, {Bucket: "lifecycle-parked", TTL: tc.ttl},
+			} {
+				if _, err := js.CreateKeyValue(ctx, bucket); err != nil {
+					t.Fatal(err)
+				}
+			}
+			parked, err := lifecycle.OpenParked(ctx, js, "lifecycle-parked")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"aa", "bb"} {
+				if _, err := parked.Park(ctx, key, "user-1", "Signed Up", time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := testLiveConfig(strings.Replace(natsURL, "nats://", "nats://intake:"+pass+"@", 1))
+			_, _, _, err = setupLive(ctx, cfg, liveEnv(), newLogger(), nil, nil, nil, func(error) {})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want an error containing %q", err, tc.want)
+			}
+			if entries, err := parked.List(ctx); err != nil || len(entries) != 2 {
+				t.Fatalf("%d entries left (%v), want 2", len(entries), err)
+			}
+		})
+	}
+}
+
+// A dry run needs none of the buckets, even with NATS configured.
+func TestDryRunStartsWithoutTheBuckets(t *testing.T) {
+	natsURL, js := startTestNATS(t)
+	cfg := testIntakeConfig()
+	cfg.live = testLiveConfig(natsURL)
+	post, stop := startIntake(t, cfg, env(map[string]string{envIntakeToken: testIntakeToken, envLogHMACKey: testLogKey}))
+	defer stop()
+	if got := post(testIntakeToken, `{"type":"track","event":"Signed Up","userId":"user-1"}`); got != http.StatusOK {
+		t.Fatalf("got %d, want 200", got)
+	}
+	for name := range js.KeyValueStoreNames(t.Context()).Name() {
+		t.Fatalf("the dry run created %s", name)
 	}
 }
 
@@ -173,6 +248,11 @@ func TestNewLiveProcessorAppliesTheRecipientLimit(t *testing.T) {
 			}
 			if users, err := processor.ReadyUsers.ReadyUsers(t.Context()); err != nil || len(users) != 0 {
 				t.Fatalf("ReadyUsers = %v, %v; want no one", users, err)
+			}
+			for user, want := range map[string]bool{"user-1": false, "user-2": true} {
+				if deleted, err := processor.People.UserDeleted(t.Context(), user); err != nil || deleted != want {
+					t.Fatalf("UserDeleted(%s) = %v, %v; want %v", user, deleted, err, want)
+				}
 			}
 		})
 	}

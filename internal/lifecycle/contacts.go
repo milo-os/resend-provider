@@ -79,8 +79,8 @@ func TrimContact(obj any) (any, error) {
 type MiloContacts struct {
 	// Reader lists Contacts, from a cache indexed by ContactSubjectIndex.
 	Reader client.Reader
-	// Users reads Milo live: Users with get only, so the address compared is
-	// the User's current one, and the Contact list ReadyUsers checks.
+	// Users reads Milo live: Users and PlatformAccesses with get only, so the
+	// address and state are current, and the Contact list ReadyUsers checks.
 	Users client.Reader
 	// Resend reads the address a Resend contact holds, to check it is the
 	// User's current one before anything is sent to it.
@@ -89,7 +89,7 @@ type MiloContacts struct {
 	Allowed *RecipientDomains
 }
 
-// liveCheckTimeout bounds ReadyUsers' live read.
+// liveCheckTimeout bounds each live read a sweep makes itself.
 const liveCheckTimeout = 10 * time.Second
 
 // ErrRecipientNotAllowed means the User's current address is outside
@@ -237,6 +237,75 @@ func (m *MiloContacts) ReadyUsers(ctx context.Context) ([]string, error) {
 		}
 	}
 	return users, nil
+}
+
+// UserDeleted satisfies People. A User being deleted counts, since that can't
+// be undone.
+func (m *MiloContacts) UserDeleted(ctx context.Context, userID string) (bool, error) {
+	user := &iamv1alpha1.User{}
+	found, err := m.getLive(ctx, userID, user)
+	if err != nil {
+		return false, fmt.Errorf("reading the user: %w", err)
+	}
+	return !found || !user.DeletionTimestamp.IsZero(), nil
+}
+
+// NeverApproved satisfies People. The PlatformAccess, named after the User, is
+// what staff and fraud checks set; the User's status only follows it, and can
+// lag. Milo treats a User without one as Pending, and sets that status.
+//
+// The PlatformAccess shows only the present, so someone approved and later
+// rejected is told by what the User's status still shows: the old state, or
+// that the approval email was due. Milo sends that email only to a verified
+// address, so an approval withdrawn before the address was verified is missed.
+func (m *MiloContacts) NeverApproved(ctx context.Context, userID string) (bool, error) {
+	user := &iamv1alpha1.User{}
+	found, err := m.getLive(ctx, userID, user)
+	if err != nil {
+		return false, fmt.Errorf("reading the user: %w", err)
+	}
+	if !found {
+		return false, ErrUserNotFound
+	}
+	access := &iamv1alpha1.PlatformAccess{}
+	found, err = m.getLive(ctx, userID, access)
+	if err != nil {
+		return false, fmt.Errorf("reading the platform access: %w", err)
+	}
+	state := user.Status.PlatformAccess
+	if found {
+		if access.Spec.UserRef.Name != userID {
+			return false, errors.New("the platform access names another user")
+		}
+		if state == iamv1alpha1.PlatformAccessStateApproved || state == iamv1alpha1.PlatformAccessStateSuspended {
+			return false, nil
+		}
+		state = access.Spec.State
+	}
+	if meta.FindStatusCondition(user.Status.Conditions,
+		string(iamv1alpha1.UserWaitlistApprovedEmailSentCondition)) != nil {
+		return false, nil
+	}
+	// Suspended usually follows Approved, so it isn't proof.
+	return state == iamv1alpha1.PlatformAccessStatePending || state == iamv1alpha1.PlatformAccessStateRejected, nil
+}
+
+// getLive reads a cluster-scoped object from Milo. found is false only when
+// Milo says that very object doesn't exist: a 404 for the path, as from a
+// proxy or while Milo doesn't serve the type, is an error.
+func (m *MiloContacts) getLive(ctx context.Context, name string, obj client.Object) (found bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, liveCheckTimeout)
+	defer cancel()
+	err = m.Users.Get(ctx, client.ObjectKey{Name: name}, obj)
+	var status apierrors.APIStatus
+	if apierrors.IsNotFound(err) && errors.As(err, &status) {
+		details := status.Status().Details
+		if details != nil && details.Name == name &&
+			!apierrors.HasStatusCause(err, metav1.CauseTypeUnexpectedServerResponse) {
+			return false, nil
+		}
+	}
+	return err == nil, err
 }
 
 // resendContactCurrent reports whether the Contact controller has handled
