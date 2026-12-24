@@ -112,6 +112,9 @@ func TestPlanCall(t *testing.T) {
 		{Call{Type: "track", Event: "datumctl Used"}, EventAgentConnected, "once", map[string]any{"via": "datumctl"}},
 		{Call{Type: "track", Event: "MCP Used"}, EventAgentConnected, "once", map[string]any{"via": "mcp"}},
 		{Call{Type: "track", Event: "Workload Deployed"}, EventResourceCreated, "kind:workload", map[string]any{"kind": "workload"}},
+		{Call{Type: "track", Event: "DNS Zone Added"}, EventResourceCreated, "kind:dns_zone", map[string]any{"kind": "dns_zone"}},
+		{Call{Type: "track", Event: "Network Load Balancer Added"}, EventResourceCreated, "kind:network_load_balancer",
+			map[string]any{"kind": "network_load_balancer"}},
 	} {
 		plan, err := PlanCall(tc.call)
 		if err != nil || plan.Event != tc.event || plan.DedupKey != tc.key {

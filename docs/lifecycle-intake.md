@@ -60,7 +60,7 @@ Each mapped call becomes at most one Resend event:
 |---|---|---|---|
 | `Signed Up` | `user.signed_up` | | person |
 | `datumctl Used`, `MCP Used` | `agent.connected` | `via` | person |
-| `Domain Added`, `Proxy Added`, `Workload Deployed`, `Tunnel Added` | `resource.created` | `kind` | person and kind |
+| `Domain Added`, `Proxy Added`, `Workload Deployed`, `Tunnel Added`, `DNS Zone Added`, `Network Load Balancer Added` | `resource.created` | `kind`: `domain`, `proxy`, `workload`, `tunnel`, `dns_zone` or `network_load_balancer` | person and kind |
 
 `Contributor Added` is not sent: rudderstack-provider's rule for it sets no
 `userId`, so the call names the account that added the member, and a
