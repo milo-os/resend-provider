@@ -65,11 +65,15 @@ func (h *harness) restart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	order, err := OpenOrder(context.Background(), h.js, "lifecycle-sent", "lifecycle-parked")
+	if err != nil {
+		t.Fatal(err)
+	}
 	old := h.processor
 	h.processor = &Processor{
 		Ledger:   &Ledger{Sent: old.Ledger.Sent, Messages: old.Ledger.Messages, Now: old.Ledger.Now},
 		Sender:   old.Sender,
-		Contacts: old.Contacts, ReadyUsers: old.ReadyUsers, People: old.People, Parked: parked,
+		Contacts: old.Contacts, ReadyUsers: old.ReadyUsers, People: old.People, Parked: parked, Order: order,
 		Metrics: old.Metrics, LogIDs: old.LogIDs, GiveUpAfter: old.GiveUpAfter, Now: old.Now,
 	}
 }

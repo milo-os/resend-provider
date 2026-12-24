@@ -16,12 +16,16 @@ type Definition struct {
 // could break a live automation.
 var Catalog = []Definition{
 	{Name: EventSignedUp},
-	{Name: EventAgentConnected, Schema: map[string]string{"via": schemaString}},
+	{Name: EventAgentConnected, Schema: map[string]string{fieldVia: schemaString}},
 	{Name: EventResourceCreated, Schema: map[string]string{"kind": schemaString}},
+	{Name: EventPaymentStepDone, Schema: map[string]string{fieldVia: schemaString}},
 }
 
 // schemaString is Resend's type for string payload fields.
 const schemaString = "string"
+
+// fieldVia is the payload field that says how a person did something.
+const fieldVia = "via"
 
 // Dedup keys for events a person gets once, whatever triggers them again.
 const onceKey = "once"
@@ -47,10 +51,10 @@ func PlanCall(call Call) (Plan, error) {
 	switch mapping.event {
 	case EventSignedUp:
 		plan.DedupKey = onceKey
-	case EventAgentConnected:
-		// The first connection by any agent counts.
+	case EventAgentConnected, EventPaymentStepDone:
+		// The first counts, whatever its via.
 		plan.DedupKey = onceKey
-		plan.Payload = map[string]any{"via": mapping.via}
+		plan.Payload = map[string]any{fieldVia: mapping.via}
 	case EventResourceCreated:
 		// The first resource of each kind.
 		plan.DedupKey = "kind:" + mapping.kind

@@ -22,10 +22,14 @@ const (
 	// domains. It is neither a miss nor recorded, so a later call sends if
 	// the list is widened.
 	OutcomeRecipientNotAllowed Outcome = "recipient_not_allowed"
-	// OutcomeParked is a call stored until its person has a usable Contact.
+	// OutcomeParked is a call stored until its person has a usable Contact and
+	// the event it follows is long enough ago.
 	OutcomeParked Outcome = "parked"
 	// OutcomeAlreadyParked is a call for an event already parked.
 	OutcomeAlreadyParked Outcome = "already_parked"
+	// OutcomeHeld is a parked call a sweep left for later, because the event
+	// it follows isn't long enough ago. It is not counted.
+	OutcomeHeld Outcome = "held"
 	// OutcomeStaleClaim, OutcomeAmbiguous, OutcomeRejected and
 	// OutcomeInvalid are misses: the person may not get the email. Each also
 	// counts in Misses.
@@ -210,6 +214,8 @@ type Processor struct {
 	// people RunParked should try again. Unused in dry run.
 	Parked     *Parked
 	ReadyUsers ReadyUsers
+	// Order keeps an event behind the one it follows. Unused in dry run.
+	Order *Order
 	// People tells an expected end to a parked call from a loss.
 	People People
 	// DryRun logs what would be sent and writes nothing.
@@ -220,7 +226,8 @@ type Processor struct {
 	// RetryAmbiguous releases the claim after a send whose outcome is
 	// unknown, such as a Resend 5xx, so RudderStack retries it under the
 	// same Idempotency-Key. When false, such a send counts as sent and as a
-	// miss. Set it only once staging shows Resend honours the key.
+	// miss, as does one of an event that others follow. Set it only once
+	// staging shows Resend honours the key.
 	RetryAmbiguous bool
 	// GiveUpAfter is how long after a call's first failed attempt the intake
 	// stops asking RudderStack to retry it, answers 200 and counts the miss.
@@ -256,7 +263,7 @@ func detached(ctx context.Context) (context.Context, context.CancelFunc) {
 // Process handles one call that Classify mapped.
 func (p *Processor) Process(ctx context.Context, log logr.Logger, call Call) Outcome {
 	plan, err := PlanCall(call)
-	outcome := p.process(ctx, log, call, plan, err)
+	outcome := p.process(ctx, log, call, plan, err, time.Time{})
 	outcome = p.maybeGiveUp(ctx, log, call, plan, outcome)
 	p.count(plan, outcome)
 	return outcome
@@ -352,7 +359,11 @@ func (p *Processor) Defer(call Call) Outcome {
 	return OutcomeDeferred
 }
 
-func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, plan Plan, planErr error) Outcome {
+// process sends a call's event, or parks it. parkedAt is when the call was
+// parked, zero for a live one.
+func (p *Processor) process(
+	ctx context.Context, log logr.Logger, call Call, plan Plan, planErr error, parkedAt time.Time,
+) Outcome {
 	log = log.WithValues("event", plan.Event, "userIdHash", p.LogIDs.ID(call.UserID),
 		"messageIdHash", p.LogIDs.ID(call.MessageID))
 	if planErr != nil {
@@ -377,6 +388,21 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 	key := SendKey(call.UserID, plan.Event, plan.DedupKey)
 	log = log.WithValues("parkedIdHash", p.LogIDs.ID(key))
 
+	since := parkedAt
+	if since.IsZero() {
+		since = p.now()
+	}
+	// Before the lookup, so a call that waits costs no Resend request in each
+	// sweep.
+	held, err := p.Order.MustWait(ctx, call.UserID, plan.Event, since, p.now())
+	if err != nil {
+		log.Error(err, "Failed to check the order of events; not sending")
+		return OutcomeLedgerUnavailable
+	}
+	if held && !parkedAt.IsZero() {
+		return OutcomeHeld
+	}
+
 	contactID, found, err := p.Contacts.Lookup(ctx, call.UserID)
 	if err != nil {
 		if errors.Is(err, ErrRecipientNotAllowed) {
@@ -389,14 +415,14 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 		}
 		if errors.Is(err, ErrRateLimited) {
 			// The Resend contact read hit the limit: a 429, never given up.
-			log.Info("Resend rate limit reached reading the contact; asking RudderStack to retry")
-			return OutcomeRateLimited
+			log.Info("Resend rate limit reached reading the contact")
+			return p.retryLater(ctx, log, call, plan, key, OutcomeRateLimited, parkedAt)
 		}
 		log.Info("Failed to look up the person's Contact", "source", lookupErrorSource(err),
 			"reason", lookupErrorReason(err))
-		return OutcomeLookupError
+		return p.retryLater(ctx, log, call, plan, key, OutcomeLookupError, parkedAt)
 	}
-	if !found {
+	if !found || held {
 		return p.park(ctx, log, call, key)
 	}
 
@@ -415,6 +441,21 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 		log.Info("A send claimed over five minutes ago never finished; counting it as sent")
 		p.recordMessage(ctx, log, call)
 		return OutcomeStaleClaim
+	}
+
+	// Again now that others can see the claim: the event this one follows may
+	// have been parked or claimed since.
+	if held, err := p.Order.MustWait(ctx, call.UserID, plan.Event, since, p.now()); err != nil || held {
+		p.release(ctx, log, claim)
+		switch {
+		case err != nil:
+			log.Error(err, "Failed to check the order of events; not sending")
+			return OutcomeLedgerUnavailable
+		case !parkedAt.IsZero():
+			return OutcomeHeld
+		default:
+			return p.park(ctx, log, call, key)
+		}
 	}
 
 	// The send runs detached from the caller: a caller hanging up mid-send
@@ -439,19 +480,24 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 		p.recordMessage(writeCtx, log, call)
 		return OutcomeDuplicate
 	case errors.Is(sendErr, ErrRateLimited):
+		log.Info("Resend rate limit reached", "reason", sendErr.Error())
+		// Parked before the claim is released, so the event is always on record.
+		outcome := p.retryLater(writeCtx, log, call, plan, key, OutcomeRateLimited, parkedAt)
 		p.release(writeCtx, log, claim)
-		log.Info("Resend rate limit reached; asking RudderStack to retry", "reason", sendErr.Error())
-		return OutcomeRateLimited
+		return outcome
 	case errors.Is(sendErr, ErrNotSent):
+		log.Error(sendErr, "The event didn't reach Resend")
+		outcome := p.retryLater(writeCtx, log, call, plan, key, OutcomeNotSent, parkedAt)
 		p.release(writeCtx, log, claim)
-		log.Error(sendErr, "The event didn't reach Resend; asking RudderStack to retry")
-		return OutcomeNotSent
+		return outcome
 	case errors.Is(sendErr, ErrRejected):
 		p.release(writeCtx, log, claim)
 		log.Error(sendErr, "Resend rejected the event")
 		p.recordMessage(writeCtx, log, call)
 		return OutcomeRejected
-	case p.RetryAmbiguous:
+	case p.RetryAmbiguous && !isFollowed(plan.Event):
+		// One that others follow must stay on record, since Resend may have
+		// it, and parking it could outlast the Idempotency-Key.
 		p.release(writeCtx, log, claim)
 		log.Error(sendErr, "The send may have failed; asking RudderStack to retry under the same Idempotency-Key")
 		return OutcomeResendError
@@ -464,7 +510,26 @@ func (p *Processor) process(ctx context.Context, log logr.Logger, call Call, pla
 	}
 }
 
-// park stores a call whose person isn't ready, for RunParked to send. It
+// retryLater is the answer to a call that failed in a way a retry can fix. A
+// live call whose event others follow is parked instead: while RudderStack
+// waits to retry it, nothing would show that it is on its way. If it can't be
+// parked, or any other call, RudderStack retries it.
+func (p *Processor) retryLater(
+	ctx context.Context, log logr.Logger, call Call, plan Plan, key string, failed Outcome, parkedAt time.Time,
+) Outcome {
+	if !parkedAt.IsZero() || !isFollowed(plan.Event) {
+		return failed
+	}
+	// The call may have failed because its own time ran out.
+	parkCtx, cancel := detached(ctx)
+	defer cancel()
+	if outcome := p.park(parkCtx, log, call, key); outcome.HTTPStatus() == http.StatusOK {
+		return outcome
+	}
+	return failed
+}
+
+// park stores a call that can't be sent yet, for RunParked to send. It
 // doesn't record the message: the parked key already covers repeats.
 func (p *Processor) park(ctx context.Context, log logr.Logger, call Call, key string) Outcome {
 	sent, _, err := p.Ledger.Peek(ctx, key)
@@ -486,7 +551,7 @@ func (p *Processor) park(ctx context.Context, log logr.Logger, call Call, key st
 	case !parked:
 		return OutcomeAlreadyParked
 	}
-	log.Info("Parked a call until the person has a Resend contact")
+	log.Info("Parked a call until it can be sent")
 	return OutcomeParked
 }
 
@@ -523,7 +588,10 @@ func (p *Processor) markSent(ctx context.Context, log logr.Logger, claim Claim) 
 	}
 }
 
+// release takes its own time, whatever the caller spent parking the call.
 func (p *Processor) release(ctx context.Context, log logr.Logger, claim Claim) {
+	ctx, cancel := detached(ctx)
+	defer cancel()
 	if err := p.Ledger.Release(ctx, claim); err != nil {
 		// The claim stays pending and no retry can send it.
 		log.Error(err, "Failed to release a claim after a failed send")

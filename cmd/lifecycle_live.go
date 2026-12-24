@@ -180,6 +180,13 @@ func setupLive(
 	if err := parked.CheckPurge(ctx); err != nil {
 		return fail(fmt.Errorf("KV bucket %s: %w", cfg.parkedBucket, err))
 	}
+	order, err := lifecycle.OpenOrder(ctx, js, cfg.sentBucket, cfg.parkedBucket)
+	if err != nil {
+		return fail(err)
+	}
+	if err := order.Check(ctx); err != nil {
+		return fail(err)
+	}
 
 	milo, err := connectMilo(nil)
 	if err != nil {
@@ -224,7 +231,7 @@ func setupLive(
 	}
 
 	ledger := &lifecycle.Ledger{Sent: sent, Messages: messages}
-	processor = newLiveProcessor(cfg, ledger, parked, contactCache, milo.users, sender, metrics, logIDs)
+	processor = newLiveProcessor(cfg, ledger, parked, order, contactCache, milo.users, sender, metrics, logIDs)
 
 	sweepCtx, stopSweep := context.WithCancel(ctx)
 	swept := make(chan struct{})
@@ -245,7 +252,8 @@ func setupLive(
 // newLiveProcessor is the sending processor, built from connections already
 // made.
 func newLiveProcessor(
-	cfg liveConfig, ledger *lifecycle.Ledger, parked *lifecycle.Parked, contacts, users client.Reader,
+	cfg liveConfig, ledger *lifecycle.Ledger, parked *lifecycle.Parked, order *lifecycle.Order,
+	contacts, users client.Reader,
 	sender *lifecycle.ResendSender, metrics *lifecycle.SendMetrics, logIDs *lifecycle.LogIDs,
 ) *lifecycle.Processor {
 	people := &lifecycle.MiloContacts{Reader: contacts, Users: users, Resend: sender, Allowed: cfg.allowed}
@@ -254,6 +262,7 @@ func newLiveProcessor(
 		Sender:         sender,
 		Contacts:       people,
 		Parked:         parked,
+		Order:          order,
 		ReadyUsers:     people,
 		People:         people,
 		Metrics:        metrics,

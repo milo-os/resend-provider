@@ -169,6 +169,8 @@ func (p *Processor) sendParked(
 				if !p.removeParked(ctx, log, entries[i]) {
 					tally.storeFailed = true
 				}
+			case OutcomeHeld:
+				// It stays, however old, and says nothing about the sweep.
 			case OutcomeRateLimited:
 				tally.sendFailed = true
 				return keep, tally
@@ -203,12 +205,12 @@ func (p *Processor) processParked(ctx context.Context, log logr.Logger, entry Pa
 	plan, err := PlanCall(call)
 	once := *p
 	once.RetryAmbiguous = false
-	outcome := once.process(callCtx, log, call, plan, err)
+	outcome := once.process(callCtx, log, call, plan, err, entry.At)
 	if outcome == OutcomeLookupError {
 		// Counted apart from live calls, so one person who stays stuck shows.
 		outcome = OutcomeParkedLookupError
 	}
-	if outcome != OutcomeAlreadyParked {
+	if outcome != OutcomeAlreadyParked && outcome != OutcomeHeld {
 		p.count(plan, outcome)
 	}
 	return outcome

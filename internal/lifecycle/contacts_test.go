@@ -502,7 +502,7 @@ func TestProcess_ResendReadRefusalIsLoggedWithStatus(t *testing.T) {
 
 	h := newHarness(t)
 	h.processor.Contacts = lookup
-	call := Call{Type: "track", Event: "Signed Up", UserID: testUser, MessageID: "m-1"}
+	call := Call{Type: "track", Event: "datumctl Used", UserID: testUser, MessageID: "m-1"}
 	if got := h.process(t, call); got != OutcomeLookupError {
 		t.Fatalf("got %s", got)
 	}
