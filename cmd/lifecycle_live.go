@@ -166,13 +166,18 @@ func setupLive(
 	if err != nil {
 		return fail(err)
 	}
-	for _, kv := range []jetstream.KeyValue{sent, parked.Bucket()} {
-		if err := checkLastingBucket(ctx, kv); err != nil {
-			return fail(err)
-		}
+	if err := checkLastingBucket(ctx, sent, 0); err != nil {
+		return fail(err)
 	}
-	// Listing needs a permission of its own; find out now if it is missing.
+	if err := checkLastingBucket(ctx, parked.Bucket(), lifecycle.MinParkedTTL); err != nil {
+		return fail(err)
+	}
+	// Listing and purging need permissions of their own; find out now if one
+	// is missing.
 	if _, err := parked.List(ctx); err != nil {
+		return fail(fmt.Errorf("KV bucket %s: %w", cfg.parkedBucket, err))
+	}
+	if err := parked.CheckPurge(ctx); err != nil {
 		return fail(fmt.Errorf("KV bucket %s: %w", cfg.parkedBucket, err))
 	}
 
@@ -258,17 +263,19 @@ func newLiveProcessor(
 	}
 }
 
-// checkLastingBucket refuses a bucket that could forget a key: one with a
-// TTL, in memory, or that discards old keys when full. A forgotten sent key
-// would let a once-only event be sent again, and a forgotten parked one would
-// lose it uncounted.
-func checkLastingBucket(ctx context.Context, kv jetstream.KeyValue) error {
+// checkLastingBucket refuses a bucket that could forget a key too soon: one
+// with a TTL under minTTL, in memory, or that discards old keys when full. A
+// zero minTTL allows no TTL at all. A forgotten sent key would let a once-only
+// event be sent again, and a forgotten parked one would lose it uncounted.
+func checkLastingBucket(ctx context.Context, kv jetstream.KeyValue, minTTL time.Duration) error {
 	status, err := kv.Status(ctx)
 	if err != nil {
 		return fmt.Errorf("reading KV bucket %s: %w", kv.Bucket(), err)
 	}
-	if status.TTL() != 0 {
-		return fmt.Errorf("KV bucket %s has a TTL of %s; its keys must never expire", kv.Bucket(), status.TTL())
+	if ttl := status.TTL(); ttl != 0 && minTTL == 0 {
+		return fmt.Errorf("KV bucket %s has a TTL of %s; its keys must never expire", kv.Bucket(), ttl)
+	} else if ttl != 0 && ttl < minTTL {
+		return fmt.Errorf("KV bucket %s has a TTL of %s; it must have none, or at least %s", kv.Bucket(), ttl, minTTL)
 	}
 	bucket, ok := status.(*jetstream.KeyValueBucketStatus)
 	if !ok {

@@ -15,12 +15,21 @@ import (
 // it is dropped, and counted as missed unless they were never approved.
 const ParkedFor = 14 * 24 * time.Hour
 
+// MinParkedTTL is the shortest TTL the parked bucket may have. NATS drops
+// entries without counting them, so the intake must have had ample time to
+// expire them itself.
+const MinParkedTTL = 2 * ParkedFor
+
 // MaxParked is the most entries parked at once. Calls parking at the same
 // moment can pass it by a few; the bucket's maxBytes is the hard limit.
 const MaxParked = 10000
 
 // parkedListTimeout bounds reading the whole bucket.
 const parkedListTimeout = 30 * time.Second
+
+// parkedPurgeCheckTimeout bounds CheckPurge. NATS doesn't answer a request it
+// denies, so that is what a missing permission takes.
+const parkedPurgeCheckTimeout = 5 * time.Second
 
 // ErrParkedFull means no more calls can be parked for now.
 var ErrParkedFull = errors.New("the parked bucket is full")
@@ -150,14 +159,28 @@ func (p *Parked) List(ctx context.Context) ([]ParkedEntry, error) {
 }
 
 // Remove deletes exactly the revision listed, never a newer entry for the
-// key. A KV delete or purge would leave a marker for ever, as the bucket has
-// no TTL, and markers count against its limits; a stream purge leaves none.
+// key. A KV delete or purge would leave a marker until the bucket's TTL, if it
+// has one, and markers count against its limits; a stream purge leaves none.
 func (p *Parked) Remove(ctx context.Context, entry ParkedEntry) error {
 	err := p.stream.Purge(ctx,
 		jetstream.WithPurgeSubject("$KV."+p.kv.Bucket()+"."+entry.Key),
 		jetstream.WithPurgeSequence(entry.Revision+1))
 	if err != nil {
 		return fmt.Errorf("removing a parked call: %w", err)
+	}
+	return nil
+}
+
+// CheckPurge reports whether entries can be removed, without removing any:
+// it purges a key no entry has, as theirs are hashes, and only below sequence
+// 1, where there are no messages.
+func (p *Parked) CheckPurge(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, parkedPurgeCheckTimeout)
+	defer cancel()
+	if err := p.stream.Purge(ctx,
+		jetstream.WithPurgeSubject("$KV."+p.kv.Bucket()+".purge-check"),
+		jetstream.WithPurgeSequence(1)); err != nil {
+		return fmt.Errorf("checking that parked calls can be removed, which needs stream purge: %w", err)
 	}
 	return nil
 }
