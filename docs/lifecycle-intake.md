@@ -305,9 +305,21 @@ sweep instead, which also shows an outage of Resend while only one person
 waits. Two or more such people do hold it back whenever nobody else is sent, so
 its alert can then stay on until they are sent or expire.
 
-Restoring `lifecycle-sent` from a backup older than `lifecycle-parked` can
-send an event twice, because an entry can outlive the record that it was
-sent. Restore the two together, or purge the parked entries.
+A restored `lifecycle-sent` has no record of events sent since the backup, so
+any of them that is parked is sent again. Restoring `lifecycle-parked` from the
+same backup doesn't help: it parks them again. Whenever you restore
+`lifecycle-sent`:
+
+1. Set `replicas` to 0 in the manifests the intake is deployed from, and wait
+   until no pod is left. Flux undoes a `kubectl scale`, which could start the
+   intake before the purge. Don't use a dry run, which answers 200 and drops
+   every call. RudderStack retries a call for 3 hours, so finish within that.
+2. Purge the parked calls before it starts again, whether or not you restored
+   them too. [Turning it off](#turning-it-off) has the command.
+
+The purge loses every event that was waiting, uncounted. It doesn't cover new
+calls: someone who repeats something they first did after the backup can still
+get that event twice.
 
 ## Limiting who is emailed
 
@@ -549,8 +561,12 @@ the bucket's TTL drops them 30 days after they were parked, uncounted.
    a NATS identity allowed to:
 
    ```sh
-   nats stream purge KV_lifecycle-parked --force
+   nats request '$JS.API.STREAM.PURGE.KV_lifecycle-parked' ""
    ```
+
+   The reply must say `"success":true`; the command exits 0 even when NATS
+   refuses. `nats stream purge --force` still asks for confirmation on a
+   bucket, so it fails without a terminal, as in a pod.
 
    Those events are never sent and not counted as missed. Calls left in place
    are sent, or expire, once the intake is live again.
