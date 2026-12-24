@@ -373,6 +373,11 @@ func TestParked_Endings(t *testing.T) {
 			milo: func(m *MiloContacts) { m.Users = &failingUserGets{Reader: m.Users, after: 2} },
 			want: OutcomeParkedExpired,
 		},
+		"unverified, unreadable Contacts": {
+			after: awaitingVerification("Unverified"),
+			milo:  func(m *MiloContacts) { m.Reader = noContactListFor{m.Reader} },
+			want:  OutcomeParkedExpired,
+		},
 		"unreadable user": {
 			after: inState("Pending", "Pending"),
 			milo:  func(m *MiloContacts) { m.Users = failingGet{m.Users, "User", errors.New("refused")} },
@@ -412,6 +417,29 @@ func TestParked_Endings(t *testing.T) {
 				t.Error("an event was sent")
 			}
 		})
+	}
+}
+
+// An unverified person who already has a Contact can be sent to, so sends that
+// fail for 14 days are a loss.
+func TestParked_FailedSendsToAnUnverifiedPersonAreLost(t *testing.T) {
+	h, before := newLimitHarness(t, "", miloUser(personAddress))
+	if got := h.process(t, personCall); got != OutcomeParked {
+		t.Fatalf("got %s, want parked", got)
+	}
+	after := newLookup(t, append(awaitingVerification("Unverified"),
+		milocontact("milo-system", "user-person", personAddress, "resend-1"))...)
+	after.Resend = before.Resend
+	h.processor.Contacts, h.processor.ReadyUsers, h.processor.People = after, after, after
+	h.resend.statuses = []int{http.StatusUnauthorized, http.StatusUnauthorized}
+	h.now = h.now.Add(ParkedFor - time.Second)
+	h.sweep()
+	h.expectParked(t, 1)
+	h.now = h.now.Add(time.Second)
+	h.sweep()
+	h.expectEnded(t, OutcomeParkedExpired)
+	if got := h.outcomes(OutcomeNotSent); got != 2 {
+		t.Errorf("outcomes{not_sent} = %v, want 2 failed sends", got)
 	}
 }
 

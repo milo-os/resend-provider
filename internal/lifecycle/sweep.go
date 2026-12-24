@@ -42,7 +42,7 @@ type People interface {
 	// approved, now or before.
 	NeverApproved(ctx context.Context, userID string) (bool, error)
 	// Unverified reports whether Milo shows that the User was approved but
-	// gets no Contact because their address isn't verified.
+	// has no Contact for their address because it isn't verified.
 	Unverified(ctx context.Context, userID string) (bool, error)
 }
 

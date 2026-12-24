@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -131,26 +132,17 @@ func (m *MiloContacts) Lookup(ctx context.Context, userID string) (string, bool,
 	if !m.Allowed.Allows(email) {
 		return "", false, ErrRecipientNotAllowed
 	}
-	want := emailHash(email)
-
-	contacts := &notificationmiloapiscomv1alpha1.ContactList{}
-	if err := m.Reader.List(ctx, contacts, client.MatchingFields{ContactSubjectIndex: userID}); err != nil {
-		return "", false, fmt.Errorf("listing contacts: %w", err)
+	contacts, err := m.contactsFor(ctx, userID, email)
+	if err != nil {
+		return "", false, err
 	}
-	var match *notificationmiloapiscomv1alpha1.Contact
-	for i := range contacts.Items {
-		contact := &contacts.Items[i]
-		if !contact.DeletionTimestamp.IsZero() || contactEmailHash(contact) != want {
-			continue
-		}
-		if match != nil {
-			// Milo's uniqueness check makes this impossible; send nothing
-			// rather than guess.
-			return "", false, nil
-		}
-		match = contact
+	// Milo's uniqueness check makes more than one impossible; send nothing
+	// rather than guess.
+	if len(contacts) != 1 {
+		return "", false, nil
 	}
-	if match == nil || !resendContactCurrent(match) || match.Status.ProviderID == "" {
+	match := &contacts[0]
+	if !resendContactCurrent(match) || match.Status.ProviderID == "" {
 		return "", false, nil
 	}
 	if m.Resend != nil {
@@ -170,6 +162,20 @@ func (m *MiloContacts) Lookup(ctx context.Context, userID string) (string, bool,
 		}
 	}
 	return match.Status.ProviderID, true, nil
+}
+
+// contactsFor returns the Contacts that name the User with this address.
+func (m *MiloContacts) contactsFor(
+	ctx context.Context, userID, email string,
+) ([]notificationmiloapiscomv1alpha1.Contact, error) {
+	list := &notificationmiloapiscomv1alpha1.ContactList{}
+	if err := m.Reader.List(ctx, list, client.MatchingFields{ContactSubjectIndex: userID}); err != nil {
+		return nil, fmt.Errorf("listing contacts: %w", err)
+	}
+	want := emailHash(email)
+	return slices.DeleteFunc(list.Items, func(contact notificationmiloapiscomv1alpha1.Contact) bool {
+		return !contact.DeletionTimestamp.IsZero() || contactEmailHash(&contact) != want
+	}), nil
 }
 
 // RecipientAllowed satisfies DryRunRecipients. It reads the User and nothing
@@ -299,7 +305,8 @@ const (
 
 // Unverified satisfies People. Milo sets the reason only for someone approved.
 // The address's state alone isn't enough: Milo had it before it began to
-// withhold Contacts, when a missing Contact was a fault.
+// withhold Contacts, when a missing Contact was a fault. Milo also sets the
+// reason for someone who already has a Contact, so having one rules it out.
 func (m *MiloContacts) Unverified(ctx context.Context, userID string) (bool, error) {
 	user := &iamv1alpha1.User{}
 	found, err := m.getLive(ctx, userID, user)
@@ -310,8 +317,12 @@ func (m *MiloContacts) Unverified(ctx context.Context, userID string) (bool, err
 		return false, ErrUserNotFound
 	}
 	synced := meta.FindStatusCondition(user.Status.Conditions, contactSyncedCondition)
-	return user.Status.EmailVerification == iamv1alpha1.EmailVerificationStateUnverified &&
-		synced != nil && synced.Status == metav1.ConditionFalse && synced.Reason == awaitingVerificationReason, nil
+	if user.Status.EmailVerification != iamv1alpha1.EmailVerificationStateUnverified ||
+		synced == nil || synced.Status != metav1.ConditionFalse || synced.Reason != awaitingVerificationReason {
+		return false, nil
+	}
+	contacts, err := m.contactsFor(ctx, userID, user.Spec.Email)
+	return err == nil && len(contacts) == 0, err
 }
 
 // getLive reads a cluster-scoped object from Milo. found is false only when

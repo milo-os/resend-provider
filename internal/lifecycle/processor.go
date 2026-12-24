@@ -68,8 +68,8 @@ const (
 	// OutcomeParkedExpired is a miss.
 
 	// OutcomeParkedExpired is a call parked for ParkedFor whose person was
-	// approved with no sign that their address is unverified, or whose state
-	// couldn't be read.
+	// approved with no sign that their address is unverified, or had a
+	// Contact, or whose state couldn't be read.
 	OutcomeParkedExpired Outcome = "parked_expired"
 	// OutcomeParkedNotApproved is a call parked for ParkedFor whose person
 	// Milo shows was never approved.

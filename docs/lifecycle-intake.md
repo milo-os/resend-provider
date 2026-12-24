@@ -236,8 +236,8 @@ for [another event](#order-of-events) are parked the same way.
   |---|---|---|
   | `parked_user_deleted` | The User was deleted. Dropped once a sweep sees it | No |
   | `parked_not_approved` | 14 days passed, and Milo shows the person was never approved: Pending or Rejected | No |
-  | `parked_unverified` | 14 days passed, and the person was approved but Milo shows it withholds their Contact because their address is unverified | No |
-  | `parked_expired` | 14 days passed, and the person was approved or suspended without that reason, or Milo couldn't tell | Yes |
+  | `parked_unverified` | 14 days passed, and the person was approved but has no Contact for their address because Milo shows it as unverified | No |
+  | `parked_expired` | 14 days passed, and the person was approved or suspended without that reason, or has a Contact, or their state couldn't be read | Yes |
 
 - **Rejected people** wait the 14 days, since Milo lets a rejected person be
   approved later.
@@ -249,10 +249,13 @@ for [another event](#order-of-events) are parked the same way.
   v0.44.1 and older give approved people a Contact without that check and never
   set the reason, so there an approved person still counts as lost, as does one
   whose verification state is empty. Newer ones also set it for an unverified
-  person who already has a Contact, so a fault with that Contact isn't counted.
-- **How that is read:** live from Milo, never from a cache, and a failed read
-  never counts as deleted, not approved or unverified. The state comes from the User's
-  PlatformAccess, because the User's own status can lag. Someone approved and
+  person who already has a Contact. That person can be sent to, so if a Contact
+  names them with their current address, or the Contacts can't be read, the call
+  counts as lost.
+- **How that is read:** live from Milo, except the Contacts, which come from the
+  same cache as for a send. A failed read never counts as deleted, not approved
+  or unverified. The state comes from the User's PlatformAccess, because the
+  User's own status can lag. Someone approved and
   later rejected counts as a loss if Milo's approval email was due to them. It
   isn't when their address was never verified.
 - **Unclear sends:** a parked send that may or may not have happened counts as
