@@ -231,6 +231,52 @@ var _ = ginko.Describe("EmailController refused recipients", func() {
 		gomega.Expect(sends()).To(gomega.Equal([]string{"uid-refused", "uid-refused"}))
 	})
 
+	ginko.It("counts a refused API key as a delivery failure", func() {
+		answers = []sendAnswer{{http.StatusUnauthorized, map[string]any{
+			"name": "validation_error", "message": "API key is invalid",
+		}}}
+		c := newClient(newEmail(), interceptor.Funcs{})
+		before := sendFailures("refused-template", notificationmiloapiscomv1alpha1.EmailDeliveryFailedReason)
+		totalBefore := totalSendFailures()
+
+		_, err := newController(c).Reconcile(ctx, req)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(sendFailures("refused-template", notificationmiloapiscomv1alpha1.EmailDeliveryFailedReason) - before).
+			To(gomega.BeEquivalentTo(1))
+		gomega.Expect(totalSendFailures() - totalBefore).To(gomega.BeEquivalentTo(1))
+	})
+
+	ginko.It("counts a refused recipient once, under its own reason", func() {
+		c := newClient(newEmail(), interceptor.Funcs{})
+		controller := newController(c)
+		before := sendFailures("refused-template", EmailRecipientRefusedReason)
+		totalBefore := totalSendFailures()
+
+		for range 2 {
+			_, err := controller.Reconcile(ctx, req)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(sendFailures("refused-template", EmailRecipientRefusedReason) - before).To(gomega.BeEquivalentTo(1))
+			gomega.Expect(totalSendFailures() - totalBefore).To(gomega.BeEquivalentTo(1))
+		}
+	})
+
+	ginko.It("counts a failed send whose status write also fails", func() {
+		answers = []sendAnswer{{http.StatusInternalServerError, map[string]any{
+			"name": "application_error", "message": "An unexpected error occurred.",
+		}}}
+		c := newClient(newEmail(), interceptor.Funcs{
+			SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+				return errors.New("milo unavailable")
+			},
+		})
+		before := sendFailures("refused-template", notificationmiloapiscomv1alpha1.EmailDeliveryFailedReason)
+
+		_, err := newController(c).Reconcile(ctx, req)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("milo unavailable")))
+		gomega.Expect(sendFailures("refused-template", notificationmiloapiscomv1alpha1.EmailDeliveryFailedReason) - before).
+			To(gomega.BeEquivalentTo(1))
+	})
+
 	ginko.It("leaves an already sent Email unchanged", func() {
 		email := newEmail()
 		email.Status.ProviderID = "delivery-0"

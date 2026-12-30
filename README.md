@@ -26,6 +26,8 @@
 
 * **Refused addresses**: If Resend refuses the `to` address as invalid, the Email's `Delivered` condition goes `False` with reason `EmailRecipientRefused` and the send isn't retried. Every other send error is retried, including a refused `cc` or `bcc` address. Emails can't be edited, and correcting the User's address doesn't restart a failed Email, so create a new one.
 
+* **Send failure metric**: The manager's `/metrics` counts failed sends in `resend_provider_email_send_failures_total`, labelled by `template` (the EmailTemplate's name) and `reason` (the reason on the `Delivered` condition). Every failed send counts, so an Email that is retried adds one each time. A refused `to` address counts once, as `EmailRecipientRefused`; a refused `cc` or `bcc` address counts as `DeliveryFailed` on every retry. Failures to read the EmailTemplate or the recipient, such as a missing User, are not counted.
+
 * **Event Correlation**: Indexes emails by providerID for efficient webhook event processing
 
 * **Priority Support**: Configurable retry delays based on email priority
