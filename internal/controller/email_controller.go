@@ -158,6 +158,8 @@ func (r *EmailController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		if refused {
 			reason = EmailRecipientRefusedReason
 		}
+		// Count before the status write, so a failed write can't hide the failure.
+		emailSendFailures.WithLabelValues(emailTemplate.Name, reason).Inc()
 		if err := r.updateEmailStatus(ctx, base, email, metav1.Condition{
 			Type:               notificationmiloapiscomv1alpha1.EmailDeliveredCondition,
 			Status:             metav1.ConditionFalse,

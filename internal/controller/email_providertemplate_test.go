@@ -178,6 +178,29 @@ var _ = ginko.Describe("EmailController.Reconcile with a provider template", fun
 		gomega.Expect(cond.Reason).To(gomega.Equal(emailprovider.ProviderTemplateNotFoundReason))
 	})
 
+	ginko.It("counts every attempt to send an unpublished Resend template", func() {
+		fakeProv.GetTemplateOutput.Published = false
+		before := sendFailures("welcome-template", emailprovider.ProviderTemplateNotPublishedReason)
+		totalBefore := totalSendFailures()
+
+		for attempt := 1; attempt <= 2; attempt++ {
+			_, err := controller.Reconcile(ctx, req)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(sendFailures("welcome-template", emailprovider.ProviderTemplateNotPublishedReason) - before).
+				To(gomega.BeEquivalentTo(attempt))
+		}
+		gomega.Expect(totalSendFailures() - totalBefore).To(gomega.BeEquivalentTo(2))
+	})
+
+	ginko.It("counts no failure for a successful send", func() {
+		totalBefore := totalSendFailures()
+
+		_, err := controller.Reconcile(ctx, req)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(fakeProv.SendEmailCallCount).To(gomega.Equal(1))
+		gomega.Expect(totalSendFailures()).To(gomega.Equal(totalBefore))
+	})
+
 	ginko.It("records a javascript: url variable on the Email and sends nothing", func() {
 		template := &notificationmiloapiscomv1alpha1.EmailTemplate{}
 		gomega.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: "welcome-template"}, template)).To(gomega.Succeed())
